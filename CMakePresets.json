@@ -24,8 +24,6 @@
         "CARES_TOOLCHAIN_NAME": "clang-glibc"
       },
       "environment": {
-        "CCACHE_DIR": "$penv{HOME}/.cache/ccache",
-        "VCPKG_DEFAULT_BINARY_CACHE": "$penv{HOME}/.cache/vcpkg/archives",
         "VCPKG_FORCE_SYSTEM_BINARIES": "1",
         "TMPDIR": "${sourceDir}/build/${presetName}/tmp",
         "TMP": "${sourceDir}/build/${presetName}/tmp",
@@ -50,8 +48,6 @@
         "CARES_TOOLCHAIN_NAME": "gcc-glibc"
       },
       "environment": {
-        "CCACHE_DIR": "$penv{HOME}/.cache/ccache",
-        "VCPKG_DEFAULT_BINARY_CACHE": "$penv{HOME}/.cache/vcpkg/archives",
         "VCPKG_FORCE_SYSTEM_BINARIES": "1",
         "TMPDIR": "${sourceDir}/build/${presetName}/tmp",
         "TMP": "${sourceDir}/build/${presetName}/tmp",
@@ -76,8 +72,6 @@
         "CARES_TOOLCHAIN_NAME": "clang-musl"
       },
       "environment": {
-        "CCACHE_DIR": "$penv{HOME}/.cache/ccache",
-        "VCPKG_DEFAULT_BINARY_CACHE": "$penv{HOME}/.cache/vcpkg/archives",
         "VCPKG_FORCE_SYSTEM_BINARIES": "1",
         "TMPDIR": "${sourceDir}/build/${presetName}/tmp",
         "TMP": "${sourceDir}/build/${presetName}/tmp",
@@ -102,8 +96,6 @@
         "CARES_TOOLCHAIN_NAME": "gcc-musl"
       },
       "environment": {
-        "CCACHE_DIR": "$penv{HOME}/.cache/ccache",
-        "VCPKG_DEFAULT_BINARY_CACHE": "$penv{HOME}/.cache/vcpkg/archives",
         "VCPKG_FORCE_SYSTEM_BINARIES": "1",
         "TMPDIR": "${sourceDir}/build/${presetName}/tmp",
         "TMP": "${sourceDir}/build/${presetName}/tmp",
