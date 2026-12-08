@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 4.0)
 include(cmake/CaresToolchain.cmake)
+if(CARES_BUILD_BENCHES)
+  list(APPEND VCPKG_MANIFEST_FEATURES benchmarks)
+endif()
 project(cares VERSION 0.1.0 DESCRIPTION "C++26 runtime-free Proactor DNS framework" LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 26)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

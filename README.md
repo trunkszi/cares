@@ -17,7 +17,10 @@ Stored callbacks use `cares::Delegate<Signature>`, an alias of `uarch::Callback<
 CMake >= 4.0. Dependencies resolve through vcpkg manifest mode using the configured registry or overlay ports.
 
 ```bash
-./cares build --preset clang-glibc-release
-./cares test  --preset clang-glibc-release
-./cares verify
+./do build -t cares_probes --preset clang-glibc-debug
+./do test -t dns_cache_test --preset clang-glibc-debug
+./do bench -t proactor_resolve_bench --preset clang-glibc-release
+./do verify tier1 --all --preset clang-glibc-debug
 ```
+
+`./cares` is an alias for `./do`. Routine CI runs core tests on Clang glibc Debug and checks compilation on GCC musl Debug. Scheduled and full manual runs also cover native audits and sanitizers.
