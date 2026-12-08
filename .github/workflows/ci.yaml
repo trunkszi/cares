@@ -203,7 +203,7 @@ jobs:
         run: |
           preset="${GRPCXX_TOOLCHAIN}-debug"
           mkdir -p "build/$preset/tmp"
-          options=()
+          options=(-DVCPKG_OVERLAY_PORTS="${VCPKG_OVERLAY_PORTS}")
           if [[ "$FULL_SUITE" == false ]]; then
             options+=(-DCARES_BUILD_BENCHES=OFF -DCARES_BUILD_EXAMPLES=OFF)
           fi
@@ -235,7 +235,10 @@ jobs:
           ./do tidy --preset clang-glibc-debug --all -j 2
       - name: ASan and UBSan tests
         if: env.FULL_SUITE == 'true' && (matrix.toolchain == 'gcc-glibc' || matrix.toolchain == 'clang-glibc')
-        run: ./do test --preset "${GRPCXX_TOOLCHAIN}-asan-ubsan" --all -j 2
+        run: |
+          mkdir -p "build/${GRPCXX_TOOLCHAIN}-asan-ubsan/tmp"
+          cmake --preset "${GRPCXX_TOOLCHAIN}-asan-ubsan" -DVCPKG_OVERLAY_PORTS="${VCPKG_OVERLAY_PORTS}"
+          ./do test --preset "${GRPCXX_TOOLCHAIN}-asan-ubsan" --all -j 2
       - name: Upload test diagnostics
         if: always()
         uses: actions/upload-artifact@v4
