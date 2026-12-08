@@ -145,6 +145,19 @@ def test_audit_hook_forwards_gate_and_budget(
     out.run_command.assert_not_called()
 
 
+def test_unknown_audit_gate_lists_choices(tmp_path):
+    from cli.verify_hooks import cares_verify_hook
+
+    request = VerifyRequest(ROOT, tmp_path, "clang-glibc-debug", "bogus")
+    with pytest.raises(ValueError) as error:
+        cares_verify_hook(request)
+    assert str(error.value) == (
+        "Unknown verification gate: bogus; choose "
+        "abi, abi-check, all, asm, asm-check, gem5, lint, mca, mca-gate, "
+        "o3, pmu, size, size-report, symbols, tier1, tma"
+    )
+
+
 def test_launcher_compatibility():
     assert os.access(ROOT / "do", os.X_OK)
     assert (ROOT / "cares").readlink() == Path("do")
