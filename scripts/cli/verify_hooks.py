@@ -30,7 +30,8 @@ def cares_verify_hook(request: VerifyRequest) -> VerifyGateResult:
     if gate in {"pmu-gate", "gem5-gate"}:
         raise ValueError(f"{gate} requires a hardware PMU or gem5 harness")
     if gate not in _GATES:
-        raise ValueError(f"Unknown verification gate: {request.gate}")
+        choices = ", ".join(sorted(_GATES | _ALIASES.keys()))
+        raise ValueError(f"Unknown verification gate: {request.gate}; choose {choices}")
     if request.extra_args or request.suite:
         raise ValueError("Select native probes with -t, --probe, or --all")
     if unknown := set(request.targets) - set(_PROBE_TARGETS):
