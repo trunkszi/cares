@@ -17,7 +17,10 @@ C++26 异步 DNS 解析库。
 需要 CMake >= 4.0。依赖通过 vcpkg manifest mode 从配置的 registry 或 overlay ports 解析。
 
 ```bash
-./cares build --preset clang-glibc-release
-./cares test  --preset clang-glibc-release
-./cares verify
+./do build -t cares_probes --preset clang-glibc-debug
+./do test -t dns_cache_test --preset clang-glibc-debug
+./do bench -t proactor_resolve_bench --preset clang-glibc-release
+./do verify tier1 --all --preset clang-glibc-debug
 ```
+
+`./cares` 是 `./do` 的兼容入口。日常 CI 使用 Clang glibc Debug 运行核心测试，使用 GCC musl Debug 检查编译。定时运行与手动全量运行还覆盖原生审计和 Sanitizer。

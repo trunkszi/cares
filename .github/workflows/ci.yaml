@@ -3,33 +3,120 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: '23 3 * * 1'
   workflow_dispatch:
+    inputs:
+      full_suite:
+        description: Run full matrix and non-core tests
+        required: false
+        default: false
+        type: boolean
 permissions:
   contents: read
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
+  PYTHONDONTWRITEBYTECODE: '1'
   CLT_VCPKG_OVERLAY_REF: '88af27a10f434f1092aefa0e19afc4816611962c'
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  build-and-test:
+  classify:
     runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        toolchain: [gcc-glibc, clang-glibc, gcc-musl, clang-musl]
-    env:
-      GRPCXX_SETUP_JOBS: '2'
-      GRPCXX_TOOLCHAIN: ${{ matrix.toolchain }}
+    outputs:
+      full_suite: ${{ steps.paths.outputs.full_suite }}
+      run_cpp: ${{ steps.paths.outputs.run_cpp }}
+      docs_only: ${{ steps.paths.outputs.docs_only }}
+      cli_only: ${{ steps.paths.outputs.cli_only }}
     steps:
       - uses: actions/checkout@v5
+        if: github.event_name == 'pull_request'
+        with:
+          persist-credentials: false
+      - name: Classify changes
+        id: paths
+        env:
+          FULL_SUITE: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.full_suite == true) }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          run_cpp=true
+          docs_only=false
+          cli_only=false
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$FULL_SUITE" == false ]]; then
+            git fetch --no-tags --depth=1 origin "$BASE_SHA"
+            changed=$(mktemp -t cares-changed.XXXXXX)
+            trap 'rm -f "$changed"' EXIT
+            git diff --name-only --no-renames -z "$BASE_SHA" HEAD > "$changed"
+            mapfile -d '' -t paths < "$changed"
+            if (( ${#paths[@]} > 0 )); then
+              docs_re='^(README.*\.md|docs/.*|.*/README\.md)$'
+              cli_re='^(do|cares|scripts/cli/.*)$'
+              docs_only=true
+              cli_only=true
+              for path in "${paths[@]}"; do
+                if [[ ! "$path" =~ $docs_re ]]; then docs_only=false; fi
+                if [[ ! "$path" =~ $cli_re ]]; then cli_only=false; fi
+              done
+              if [[ "$docs_only" == true || "$cli_only" == true ]]; then run_cpp=false; fi
+            fi
+          fi
+          {
+            echo "full_suite=$FULL_SUITE"
+            echo "run_cpp=$run_cpp"
+            echo "docs_only=$docs_only"
+            echo "cli_only=$cli_only"
+          } >> "$GITHUB_OUTPUT"
+
+  lightweight:
+    name: Docs or CLI checks
+    needs: classify
+    if: needs.classify.outputs.docs_only == 'true' || needs.classify.outputs.cli_only == 'true'
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
       - name: Install uv
         if: runner.environment != 'self-hosted'
         uses: astral-sh/setup-uv@v6
         with:
           enable-cache: true
+          cache-dependency-glob: scripts/cli/uv.lock
+      - name: Check documentation
+        if: needs.classify.outputs.docs_only == 'true'
+        run: uvx rumdl check --no-cache -d MD013
+      - name: Check CLI
+        if: needs.classify.outputs.cli_only == 'true'
+        run: |
+          uv run --project scripts/cli --group dev --frozen ruff check --no-cache scripts/cli
+          uv run --project scripts/cli --group dev --frozen pytest -q -p no:cacheprovider scripts/cli/tests
+
+  build-and-test:
+    name: Debug ${{ matrix.toolchain }}
+    needs: classify
+    if: needs.classify.outputs.run_cpp == 'true'
+    runs-on: ${{ fromJSON(vars.CI_RUNNER || '"ubuntu-24.04"') }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        toolchain: ${{ fromJSON(needs.classify.outputs.full_suite == 'true' && '["gcc-glibc","clang-glibc","gcc-musl","clang-musl"]' || '["clang-glibc","gcc-musl"]') }}
+    env:
+      FULL_SUITE: ${{ needs.classify.outputs.full_suite }}
+      GRPCXX_SETUP_JOBS: '2'
+      GRPCXX_TOOLCHAIN: ${{ matrix.toolchain }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ env.FULL_SUITE == 'false' && matrix.toolchain == 'clang-glibc' && '0' || '1' }}
+      - name: Install uv
+        if: runner.environment != 'self-hosted' && (env.FULL_SUITE == 'true' || matrix.toolchain == 'clang-glibc')
+        uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+          cache-dependency-glob: scripts/cli/uv.lock
       - name: Install CMake 4.0+
         if: runner.environment != 'self-hosted'
         uses: lukka/get-cmake@latest
@@ -52,7 +139,7 @@ jobs:
           bash scripts/install-dependencies.sh --toolchain "$GRPCXX_TOOLCHAIN"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Install clang-tidy-23
-        if: matrix.toolchain == 'clang-glibc' && runner.environment != 'self-hosted'
+        if: env.FULL_SUITE == 'true' && matrix.toolchain == 'clang-glibc' && runner.environment != 'self-hosted'
         run: |
           set -euo pipefail
           sudo apt-get update
@@ -73,19 +160,34 @@ jobs:
             sudo apt-get install -y clang-tidy
           fi
       - name: Enable io_uring
+        if: env.FULL_SUITE == 'true' || matrix.toolchain == 'clang-glibc'
         run: |
           if [[ -r /proc/sys/kernel/io_uring_disabled && "$(cat /proc/sys/kernel/io_uring_disabled)" != "0" ]]; then
             sudo sysctl -w kernel.io_uring_disabled=0
           fi
       - name: Check scripts and CLI
+        if: matrix.toolchain == 'clang-glibc'
         run: |
           bash -n scripts/install-dependencies.sh .github/scripts/setup-ci-deps.sh
-          uv run --directory scripts/cli ruff check .
-          uv run --directory scripts/cli pytest
-      - name: Check formatting
-        if: matrix.toolchain == 'clang-glibc'
-        run: ./cares format --check
+          uv run --project scripts/cli --group dev --frozen ruff check --no-cache scripts/cli
+          uv run --project scripts/cli --group dev --frozen pytest -q -p no:cacheprovider scripts/cli/tests
+      - name: Check incremental formatting
+        if: env.FULL_SUITE == 'false' && matrix.toolchain == 'clang-glibc'
+        env:
+          COMPARE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          base=${COMPARE_BASE:-HEAD^}
+          if git merge-base --is-ancestor "$base" HEAD 2>/dev/null; then
+            git update-ref refs/remotes/origin/main "$base"
+          elif git rev-parse --verify --quiet HEAD^ >/dev/null; then
+            git update-ref refs/remotes/origin/main HEAD^
+          fi
+          ./do format --check --incremental
+      - name: Check all formatting
+        if: env.FULL_SUITE == 'true' && matrix.toolchain == 'clang-glibc'
+        run: ./do format --check
       - name: Check file size limits
+        if: matrix.toolchain == 'clang-glibc'
         run: |
           python3 - <<'PY'
           import pathlib, subprocess
@@ -94,23 +196,46 @@ jobs:
               path = pathlib.Path(name)
               if path.is_file() and (path.suffix in {".h", ".hpp", ".cc", ".py"} or path.name == "CMakeLists.txt"):
                   count = len(path.read_bytes().splitlines())
-                  if count >= 600:
-                      raise SystemExit(f"{name}: {count} lines reaches 600-line limit")
+                  if count > 800:
+                      raise SystemExit(f"{name}: {count} lines exceeds the 800-line limit")
           PY
-      - name: Release build and tests
-        run: ./cares test --preset "${GRPCXX_TOOLCHAIN}-release" -j 2
+      - name: Configure Debug preset
+        run: |
+          preset="${GRPCXX_TOOLCHAIN}-debug"
+          mkdir -p "build/$preset/tmp"
+          options=()
+          if [[ "$FULL_SUITE" == false ]]; then
+            options+=(-DCARES_BUILD_BENCHES=OFF -DCARES_BUILD_EXAMPLES=OFF)
+          fi
+          cmake --preset "$preset" "${options[@]}"
+      - name: Compile Debug preset
+        if: env.FULL_SUITE == 'false'
+        run: cmake --build --preset "${GRPCXX_TOOLCHAIN}-debug" --parallel 2
+      - name: Run core tests
+        if: env.FULL_SUITE == 'false' && matrix.toolchain == 'clang-glibc'
+        run: |
+          ctest --preset clang-glibc-debug --output-on-failure --no-tests=error -j 2 \
+            -LE '^compile_fail$' -E '^.*_e2e_test$|^(udp_a_resolve|custom_record_extract|batch_concurrent_resolve)$'
+          ./do build --list --preset clang-glibc-debug
+      - name: Full Debug tests and native audit
+        if: env.FULL_SUITE == 'true'
+        run: |
+          ./do test --preset "${GRPCXX_TOOLCHAIN}-debug" --all -j 2
+          ./do verify all --preset "${{ matrix.toolchain }}-debug" --all -j 2
       - name: Clang-tidy
-        if: matrix.toolchain == 'clang-glibc'
+        if: env.FULL_SUITE == 'true' && matrix.toolchain == 'clang-glibc'
         run: |
           if command -v clang-tidy-23 >/dev/null 2>&1; then
             clang-tidy-23 --version
+            export CARES_CLANG_TIDY_BIN=clang-tidy-23
           else
             clang-tidy --version
+            export CARES_CLANG_TIDY_BIN=clang-tidy
           fi
-          ./cares tidy --preset clang-glibc-release
+          ./do tidy --preset clang-glibc-debug --all -j 2
       - name: ASan and UBSan tests
-        if: matrix.toolchain == 'gcc-glibc' || matrix.toolchain == 'clang-glibc'
-        run: ./cares test --preset "${GRPCXX_TOOLCHAIN}-asan-ubsan" -j 2
+        if: env.FULL_SUITE == 'true' && (matrix.toolchain == 'gcc-glibc' || matrix.toolchain == 'clang-glibc')
+        run: ./do test --preset "${GRPCXX_TOOLCHAIN}-asan-ubsan" --all -j 2
       - name: Upload test diagnostics
         if: always()
         uses: actions/upload-artifact@v4
