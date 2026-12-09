@@ -17,7 +17,7 @@ permissions:
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
   PYTHONDONTWRITEBYTECODE: '1'
-  CLT_VCPKG_OVERLAY_REF: '88af27a10f434f1092aefa0e19afc4816611962c'
+  TRUNKSZI_VCPKG_OVERLAY_REF: '4d97d4fb9d7982095ede2aada30e591dbdb5c546'
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -131,10 +131,8 @@ jobs:
             ~/.local/toolchain/gcc-glibc
             ~/.cache/vcpkg/archives
             ~/.cache/ccache
-          key: cares-vcpkg-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.toolchain }}-${{ hashFiles('scripts/install-dependencies.sh', '.github/scripts/setup-ci-deps.sh', 'CMakePresets.json', '.github/ci-ports/**', 'vcpkg.json') }}
+          key: cares-vcpkg-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.toolchain }}-${{ hashFiles('scripts/install-dependencies.sh', '.github/scripts/setup-ci-deps.sh', 'CMakePresets.json', '.github/workflows/ci.yaml', 'vcpkg.json') }}
       - name: Install native compiler and dependencies
-        env:
-          CI_PAT: ${{ secrets.CI_PAT }}
         run: |
           bash scripts/install-dependencies.sh --toolchain "$GRPCXX_TOOLCHAIN"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
