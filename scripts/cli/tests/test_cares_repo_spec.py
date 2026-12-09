@@ -101,7 +101,7 @@ def test_preset_resolution(compiler, debug, dev, suffix, build_type, sanitizers)
         assert get_preset_cache_variable(preset, key) == value
     for key, path_suffix in {
         "CMAKE_TOOLCHAIN_FILE": "/.vcpkg/scripts/buildsystems/vcpkg.cmake",
-        "VCPKG_OVERLAY_PORTS": "/.local/vcpkg",
+        "VCPKG_OVERLAY_PORTS": "/.local/trunkszi-vcpkg",
         "VCPKG_OVERLAY_TRIPLETS": "/cmake/triplets",
     }.items():
         assert get_preset_cache_variable(preset, key).endswith(path_suffix)

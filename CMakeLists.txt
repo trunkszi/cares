@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 4.0)
 include(cmake/CaresToolchain.cmake)
+include(cmake/CaresEnsureVcpkgOverlay.cmake)
 if(CARES_BUILD_BENCHES)
   list(APPEND VCPKG_MANIFEST_FEATURES benchmarks)
 endif()
