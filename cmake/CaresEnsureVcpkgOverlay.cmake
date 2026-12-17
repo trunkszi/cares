@@ -4,7 +4,7 @@ if(NOT CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR OR
 endif()
 
 function(cares_ensure_vcpkg_overlay)
-  set(default_overlay "$ENV{HOME}/.local/trunkszi-vcpkg")
+  set(default_overlay "$ENV{HOME}/.local/trunkszi/vcpkg")
   set(overlays "${VCPKG_OVERLAY_PORTS}")
   if((overlays STREQUAL "" OR overlays STREQUAL default_overlay) AND NOT "$ENV{VCPKG_OVERLAY_PORTS}" STREQUAL "")
     cmake_path(CONVERT "$ENV{VCPKG_OVERLAY_PORTS}" TO_CMAKE_PATH_LIST overlays)
@@ -23,7 +23,7 @@ function(cares_ensure_vcpkg_overlay)
   endif()
 
   if(NOT IS_DIRECTORY "${default_overlay}")
-    set(parent "$ENV{HOME}/.local")
+    set(parent "$ENV{HOME}/.local/trunkszi")
     file(MAKE_DIRECTORY "${parent}")
     file(LOCK "${parent}/.trunkszi-vcpkg.lock" GUARD FUNCTION TIMEOUT 180)
     if(NOT IS_DIRECTORY "${default_overlay}")
@@ -37,7 +37,7 @@ function(cares_ensure_vcpkg_overlay)
       if(ssh_command STREQUAL "")
         set(ssh_command "ssh")
       endif()
-      foreach(repository IN ITEMS "https://github.com/trunkszi/vcpkg.git" "git@github.com:trunkszi/vcpkg.git")
+      foreach(repository IN ITEMS "git@github.com:trunkszi/vcpkg.git" "https://github.com/trunkszi/vcpkg.git")
         execute_process(
           COMMAND "${CMAKE_COMMAND}" -E env GIT_TERMINAL_PROMPT=0
             "GIT_SSH_COMMAND=${ssh_command} -o BatchMode=yes -o ConnectTimeout=5"
