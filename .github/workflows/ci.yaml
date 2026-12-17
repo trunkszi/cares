@@ -17,7 +17,7 @@ permissions:
 env:
   FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: 'true'
   PYTHONDONTWRITEBYTECODE: '1'
-  TRUNKSZI_VCPKG_OVERLAY_REF: '4d97d4fb9d7982095ede2aada30e591dbdb5c546'
+  TRUNKSZI_VCPKG_OVERLAY_REF: 'b8cfd4b96924dab2cfd8844246d87daa967da383'
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -133,6 +133,8 @@ jobs:
             ~/.cache/ccache
           key: cares-vcpkg-v1-${{ runner.os }}-${{ runner.arch }}-${{ matrix.toolchain }}-${{ hashFiles('scripts/install-dependencies.sh', '.github/scripts/setup-ci-deps.sh', 'CMakePresets.json', '.github/workflows/ci.yaml', 'vcpkg.json') }}
       - name: Install native compiler and dependencies
+        env:
+          VCPKG_DEPLOY_KEY: ${{ secrets.VCPKG_DEPLOY_KEY }}
         run: |
           bash scripts/install-dependencies.sh --toolchain "$GRPCXX_TOOLCHAIN"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"

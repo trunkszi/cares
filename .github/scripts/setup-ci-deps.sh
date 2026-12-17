@@ -2,7 +2,7 @@
 # Provision the CI toolchain and a pinned public overlay snapshot.
 set -euo pipefail
 
-DEFAULT_TRUNKSZI_VCPKG_OVERLAY_REF="4d97d4fb9d7982095ede2aada30e591dbdb5c546"
+DEFAULT_TRUNKSZI_VCPKG_OVERLAY_REF="b8cfd4b96924dab2cfd8844246d87daa967da383"
 TRUNKSZI_VCPKG_OVERLAY_URL="https://github.com/trunkszi/vcpkg.git"
 
 detect_distro_tag() {
@@ -100,12 +100,37 @@ resolve_overlay_ports() (
         exit 1
     fi
 
-    local stage
+    local stage fetch_url="$TRUNKSZI_VCPKG_OVERLAY_URL"
     stage="$(mktemp -d "$cache_root/vcpkg/.snap-${overlay_ref:0:12}.XXXXXXXX")" || exit 1
     trap 'rm -rf -- "$stage"' EXIT
     git -C "$stage" init --quiet || exit 1
-    if ! GIT_TERMINAL_PROMPT=0 git -C "$stage" fetch --quiet --depth=1 \
-        "$TRUNKSZI_VCPKG_OVERLAY_URL" "$overlay_ref" ||
+    local -a git_env=(GIT_TERMINAL_PROMPT=0)
+    if [[ -n "${VCPKG_DEPLOY_KEY:-}" ]]; then
+        (umask 077; mkdir -p "$HOME/.ssh")
+        local key_path="$HOME/.ssh/id_ci_vcpkg"
+        (umask 077; printf '%s\n' "${VCPKG_DEPLOY_KEY%$'\n'}" > "$key_path")
+        if [[ ! -s "$HOME/.ssh/known_hosts" ]] || ! grep -q "github.com" "$HOME/.ssh/known_hosts" 2>/dev/null; then
+            ssh-keyscan -t ed25519,rsa github.com >> "$HOME/.ssh/known_hosts" 2>/dev/null || true
+        fi
+        chmod 600 "$HOME/.ssh/known_hosts" 2>/dev/null || true
+        touch "$HOME/.ssh/config"
+        chmod 600 "$HOME/.ssh/config"
+        if ! grep -q "^Host github-ci-vcpkg$" "$HOME/.ssh/config" 2>/dev/null; then
+            cat >> "$HOME/.ssh/config" <<EOF
+
+Host github-ci-vcpkg
+  HostName github.com
+  User git
+  IdentityFile ${key_path}
+  IdentitiesOnly yes
+  StrictHostKeyChecking accept-new
+EOF
+        fi
+        git_env+=("GIT_SSH_COMMAND=ssh -F $HOME/.ssh/config -o UserKnownHostsFile=$HOME/.ssh/known_hosts -o BatchMode=yes -o ConnectTimeout=15")
+        fetch_url="git@github-ci-vcpkg:trunkszi/vcpkg.git"
+    fi
+    if ! env "${git_env[@]}" git -C "$stage" fetch --quiet --depth=1 \
+        "$fetch_url" "$overlay_ref" ||
         ! git -C "$stage" checkout --quiet --detach FETCH_HEAD ||
         [[ "$(git -C "$stage" rev-parse --verify HEAD)" != "$overlay_ref" ]]; then
         printf 'Error: could not check out trunkszi/vcpkg at %s\n' "$overlay_ref" >&2
