@@ -2,7 +2,7 @@
 # Provision the CI toolchain and a pinned public overlay snapshot.
 set -euo pipefail
 
-DEFAULT_TRUNKSZI_VCPKG_OVERLAY_REF="b8cfd4b96924dab2cfd8844246d87daa967da383"
+DEFAULT_TRUNKSZI_VCPKG_OVERLAY_REF="1714ee4dae519d9680ddc8657a362e79312e0d31"
 TRUNKSZI_VCPKG_OVERLAY_URL="https://github.com/trunkszi/vcpkg.git"
 
 detect_distro_tag() {
