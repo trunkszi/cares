@@ -76,25 +76,30 @@ class Resolver {
   Resolver& operator=(const Resolver&) = delete ("resolver owns one proactor claim");
   Resolver(Resolver&& other) noexcept
       : polls_(other.config_.subsystem_id), cache_(other.config_.cache_config), config_(other.config_) {
-    if (other.proactor_ != nullptr) Steal(&other);
+    if (other.proactor_ != nullptr) {
+      Steal(&other);
+    } else if (other.phase_ == DriverPhase::Faulted) {
+      phase_ = DriverPhase::Faulted;
+      last_fault_ = other.last_fault_;
+    }
   }
   Resolver& operator=(Resolver&& other) noexcept {
     if (this != &other) {
+      detail::NoteResolverDestroyed(this);
       Quiesce();
       detail::ReleaseProactor(proactor_, config_.subsystem_id);
       proactor_ = nullptr;
-      if (other.proactor_ != nullptr)
+      if (other.proactor_ != nullptr) {
         Steal(&other);
-      else {
-        pool_.reset();
-        core_.SetSocketObserver({});
-        core_ = {};
-        foreign_ready_ = false;
+      } else {
+        ResetInert(other.phase_ == DriverPhase::Faulted ? DriverPhase::Faulted : DriverPhase::Idle,
+                   other.phase_ == DriverPhase::Faulted ? other.last_fault_ : Error{});
       }
     }
     return *this;
   }
   ~Resolver() noexcept {
+    detail::NoteResolverDestroyed(this);
     Quiesce();
     core_.SetSocketObserver({});
     detail::ReleaseProactor(proactor_, config_.subsystem_id);
@@ -111,7 +116,14 @@ class Resolver {
     if (!parsed) return std::unexpected(parsed.error());
     if (auto fast = TryFast(*parsed); fast) {
       if (!*fast) return std::unexpected(fast->error());
-      if (cb) cb(std::move(*fast));
+      if (cb) {
+        if (stepping_) {
+          cb(std::move(*fast));
+        } else {
+          detail::StepGate gate{this, &stepping_};
+          cb(std::move(*fast));
+        }
+      }
       return QueryHandle::Pack(0xffffu, 1, detail::kFastMark);
     }
     if (parsed->host.size() >= 256) return std::unexpected(Error::BadName());
@@ -131,20 +143,22 @@ class Resolver {
     if (want_v4) {
       auto sub = core_.SubmitSearch(name, DnsClass::IN, DnsType::A, uarch::bind<&EndpointNode::OnV4>(node));
       if (!sub) {
-        ReleaseNode(&node);
+        if (detail::NodeLive(node.state)) ReleaseNode(&node);
         return std::unexpected(sub.error());
       }
-      node.v4 = *sub;
+      if (detail::NodeLive(node.state)) node.v4 = *sub;
     }
     if (want_v6) {
       auto sub = core_.SubmitSearch(name, DnsClass::IN, DnsType::AAAA, uarch::bind<&EndpointNode::OnV6>(node));
       if (!sub) {
-        node.state = detail::MarkNodeSuppress(node.state);
-        if (want_v4) static_cast<void>(core_.CancelQuery(node.v4));
-        if (detail::NodeLive(node.state)) ReleaseNode(&node);
+        if (detail::NodeLive(node.state)) {
+          node.state = detail::MarkNodeSuppress(node.state);
+          if (want_v4 && !detail::NodeV4Done(node.state)) static_cast<void>(core_.CancelQuery(node.v4));
+          ReleaseNode(&node);
+        }
         return std::unexpected(sub.error());
       }
-      node.v6 = *sub;
+      if (detail::NodeLive(node.state)) node.v6 = *sub;
     }
     return QueryHandle::Pack(slot, gen, detail::kJobMark);
   }
@@ -211,8 +225,20 @@ class Resolver {
   }
   void CancelAll() noexcept {
     if (pool_ != nullptr) {
-      for (auto& node : pool_->nodes)
-        if (node.owner == this && detail::NodeLive(node.state)) node.state = detail::MarkNodeSuppress(node.state);
+      const bool in_cb = core_.InCallback();
+      for (auto& node : pool_->nodes) {
+        if (node.owner == this && detail::NodeLive(node.state)) {
+          node.state = detail::MarkNodeSuppress(node.state);
+          if (in_cb) {
+            if (detail::NodeWantV4(node.state) && !detail::NodeV4Done(node.state)) {
+              static_cast<void>(core_.CancelQuery(node.v4));
+            }
+            if (detail::NodeWantV6(node.state) && !detail::NodeV6Done(node.state)) {
+              static_cast<void>(core_.CancelQuery(node.v6));
+            }
+          }
+        }
+      }
     }
     core_.CancelAll();
     if (pool_ != nullptr) {
@@ -221,21 +247,34 @@ class Resolver {
     }
   }
   void StepDriver() noexcept {
-    if (proactor_ == nullptr || stepping_) return;
-    detail::StepGate gate{&stepping_};
+    if (proactor_ == nullptr || stepping_ || core_.InCallback()) return;
+    detail::StepGate gate{this, &stepping_};
     if (phase_ == DriverPhase::Faulted) {
       PublishCallbacks();
       return;
     }
     phase_ = DriverPhase::HarvestReadySockets;
     Harvest();
+    if (!gate.pin.alive) return;
     if (phase_ != DriverPhase::Faulted) {
       phase_ = DriverPhase::FlushSocketSubmissions;
-      if (FlushSockets() && phase_ != DriverPhase::Faulted) {
-        phase_ = DriverPhase::ReconcileTimer;
-        ReconcileTimer();
+      const auto flush_res = FlushSockets();
+      const bool flush_backpressure = !flush_res && detail::IsTransientError(flush_res.error());
+      if (!flush_res && !flush_backpressure) RecordFault(flush_res.error());
+      if (phase_ != DriverPhase::Faulted) {
+        if (!flush_backpressure) phase_ = DriverPhase::ReconcileTimer;
+        const auto timer_res = ReconcileTimer();
+        const bool timer_backpressure = !timer_res && detail::IsTransientError(timer_res.error());
+        if (!timer_res && !timer_backpressure) RecordFault(timer_res.error());
+        if (phase_ != DriverPhase::Faulted) {
+          if (flush_backpressure)
+            phase_ = DriverPhase::FlushSocketSubmissions;
+          else if (timer_backpressure)
+            phase_ = DriverPhase::ReconcileTimer;
+          else
+            phase_ = DriverPhase::Idle;
+        }
       }
-      if (phase_ != DriverPhase::Faulted) phase_ = DriverPhase::Idle;
     }
     PublishCallbacks();
   }
@@ -245,24 +284,51 @@ class Resolver {
   [[nodiscard]] constexpr DriverPhase Phase() const noexcept { return phase_; }
   [[nodiscard]] constexpr std::uint8_t SubsystemId() const noexcept { return config_.subsystem_id; }
   [[nodiscard]] constexpr bool CanRoute(std::uint8_t id) const noexcept { return id == config_.subsystem_id; }
-  /** @brief Replaces the observer for foreign-subsystem completion runs. */
+  /** @brief Replaces the observer for foreign-subsystem completion runs.
+   *  Always overwrites the delegate so scoped unbind destructors never retain a dangling pointer.
+   *  Clearing while sibling resolvers share this proactor faults this resolver.
+   */
   void SetForeignBatchObserver(ForeignBatchObserver observer) noexcept {
     config_.foreign_observer = observer;
-    foreign_ready_ = static_cast<bool>(observer);
+    if (proactor_ == nullptr) return;
+    if (!detail::ForceUpdateProactorObserver(proactor_, config_.subsystem_id, static_cast<bool>(observer))) {
+      RecordFault(Error::InvalidArgument());
+    }
+  }
+  /** @brief Checked observer replacement: rejects clearing while siblings share this proactor without mutating. */
+  [[nodiscard]] Result<void> TrySetForeignBatchObserver(ForeignBatchObserver observer) noexcept {
+    if (proactor_ == nullptr) return std::unexpected(Error::InvalidArgument());
+    if (!detail::UpdateProactorObserver(proactor_, config_.subsystem_id, static_cast<bool>(observer))) {
+      return std::unexpected(Error::InvalidArgument());
+    }
+    config_.foreign_observer = observer;
+    return {};
   }
   /** @brief Observer currently bound for foreign-subsystem completion runs. */
   [[nodiscard]] ForeignBatchObserver ForeignObserver() const noexcept { return config_.foreign_observer; }
   /** @brief Binds `Router::OnForeignDeliveries`, or clears the observer when `router` is null. */
   template <typename Router>
   void BindForeignRouter(Router* router) noexcept {
-    if (router == nullptr)
-      config_.foreign_observer = {};
-    else
-      config_.foreign_observer = uarch::bind<&Router::OnForeignDeliveries>(*router);
-    foreign_ready_ = static_cast<bool>(config_.foreign_observer);
+    SetForeignBatchObserver(router == nullptr ? ForeignBatchObserver{} : uarch::bind<&Router::OnForeignDeliveries>(*router));
+  }
+  /** @brief Checked router bind/unbind: rejects clearing while siblings share this proactor without mutating. */
+  template <typename Router>
+  [[nodiscard]] Result<void> TryBindForeignRouter(Router* router) noexcept {
+    return TrySetForeignBatchObserver(router == nullptr ? ForeignBatchObserver{}
+                                                        : uarch::bind<&Router::OnForeignDeliveries>(*router));
   }
 
   void OnCompletions(std::span<const uring::Delivery> deliveries) noexcept {
+    detail::ResolverPin pin{this};
+    auto flush_ready = [this, &pin](std::span<const ares_fd_events_t> batch) noexcept -> bool {
+      ready_count_ = 0;
+      std::array<ares_fd_events_t, MaxSockets> local{};
+      for (std::size_t i = 0; i < batch.size(); ++i) local[i] = batch[i];
+      if (auto res = core_.ProcessBatch(std::span<const ares_fd_events_t>{local.data(), batch.size()}); !res) {
+        if (pin.alive) RecordFault(res.error());
+      }
+      return pin.alive && proactor_ != nullptr;
+    };
     for (const auto& delivery : deliveries) {
       const auto token = delivery.completion.token;
       const auto result = delivery.completion.result;
@@ -271,7 +337,10 @@ class Resolver {
         if (outcome.fired) timer_fired_ = true;
         if (outcome.matched) continue;
       }
-      ready_count_ = detail::HandlePollCqe(std::span{arms_}, &polls_, std::span{ready_}, ready_count_, token, result);
+      const auto next_ready =
+          detail::HandlePollCqe(std::span{arms_}, &polls_, std::span{ready_}, ready_count_, token, result, flush_ready);
+      if (!pin.alive || proactor_ == nullptr) return;
+      ready_count_ = next_ready;
     }
   }
 
@@ -349,8 +418,7 @@ class Resolver {
     if (auto gate = LibraryGuard::EnsureThreadingDisabled(); !gate) return std::unexpected(gate.error());
     Resolver resolver{std::move(*guard), proactor, cfg, std::make_unique<EndpointPool>()};
     resolver.polls_.SetSubsystemId(cfg.subsystem_id);
-    resolver.foreign_ready_ = static_cast<bool>(cfg.foreign_observer);
-    if (!detail::ClaimProactor(resolver.proactor_, cfg.subsystem_id, &resolver.foreign_ready_)) {
+    if (!detail::ClaimProactor(resolver.proactor_, cfg.subsystem_id, static_cast<bool>(cfg.foreign_observer))) {
       resolver.proactor_ = nullptr;
       return std::unexpected(Error::InvalidArgument());
     }
@@ -372,12 +440,37 @@ class Resolver {
     return resolver;
   }
 
+  void ResetInert(DriverPhase next_phase, Error fault) noexcept {
+    guard_ = LibraryGuard{};
+    proactor_ = nullptr;
+    pool_.reset();
+    core_.SetSocketObserver({});
+    core_ = {};
+    polls_.ClearAll();
+    arms_.fill(detail::PollArm{});
+    ready_count_ = pending_count_ = 0;
+    timer_fired_ = false;
+    stepping_ = false;
+    phase_ = next_phase;
+    last_fault_ = fault;
+  }
+
   void Steal(Resolver* other) noexcept {
     if (other == nullptr || other->proactor_ == nullptr) return;
+    detail::NoteResolverDestroyed(other);
     other->Quiesce();
-    detail::ReleaseProactor(other->proactor_, other->config_.subsystem_id);
+    const bool other_faulted = other->phase_ == DriverPhase::Faulted || other->pool_ == nullptr;
+    const auto other_fault = other->last_fault_;
+    auto* proactor = std::exchange(other->proactor_, nullptr);
+    const auto sub_id = other->config_.subsystem_id;
+    if (other_faulted || !detail::TransferProactorClaim(proactor, sub_id)) {
+      detail::ReleaseProactor(proactor, sub_id);
+      other->ResetInert(DriverPhase::Idle, {});
+      ResetInert(DriverPhase::Faulted, other_faulted ? other_fault : Error::InvalidArgument());
+      return;
+    }
     guard_ = std::move(other->guard_);
-    proactor_ = std::exchange(other->proactor_, nullptr);
+    proactor_ = proactor;
     core_.SetSocketObserver({});
     core_ = std::move(other->core_);
     polls_ = std::move(other->polls_);
@@ -387,21 +480,15 @@ class Resolver {
     pool_ = std::move(other->pool_);
     arms_ = other->arms_;
     other->arms_.fill(detail::PollArm{});
-    other->foreign_ready_ = false;
+    other->ready_count_ = other->pending_count_ = 0;
+    other->timer_fired_ = false;
+    other->stepping_ = false;
     ready_count_ = pending_count_ = 0;
     timer_fired_ = false;
     stepping_ = false;
     phase_ = DriverPhase::Idle;
-    foreign_ready_ = static_cast<bool>(config_.foreign_observer);
+    last_fault_ = {};
     polls_.SetSubsystemId(config_.subsystem_id);
-    if (!detail::ClaimProactor(proactor_, config_.subsystem_id, &foreign_ready_)) {
-      proactor_ = nullptr;
-      pool_.reset();
-      core_.SetSocketObserver({});
-      core_ = {};
-      foreign_ready_ = false;
-      return;
-    }
     Rebind();
   }
 
@@ -413,44 +500,93 @@ class Resolver {
     }
   }
 
+  void RecordFault(Error err) noexcept {
+    if (last_fault_.IsOk()) last_fault_ = err;
+    phase_ = DriverPhase::Faulted;
+  }
+
+  [[nodiscard]] Error FaultError() const noexcept {
+    return last_fault_.IsOk() ? Error::FromUring(uring::UringErrorCode::kInvalid) : last_fault_;
+  }
+
   void Quiesce() noexcept {
     if (proactor_ == nullptr || phase_ == DriverPhase::DrainingCancel) return;
+    const bool was_faulted = phase_ == DriverPhase::Faulted;
     phase_ = DriverPhase::DrainingCancel;
+    if (!detail::IsProactorOwnerThread(proactor_, config_.subsystem_id)) {
+      // Detach socket observer before CancelAll so ares_cancel closing non-STAYOPEN sockets never touches the ring.
+      core_.SetSocketObserver({});
+      CancelAll();
+      if (pool_ != nullptr && pool_->HasLiveKernelArms(arms_)) {
+        RecordFault(Error::InvalidArgument());
+        detail::LeakPinnedObject(pool_);
+      } else {
+        phase_ = was_faulted ? DriverPhase::Faulted : DriverPhase::Idle;
+      }
+      return;
+    }
     CancelAll();
     for (auto& arm : arms_)
       if (arm.poll_live) RequestCancelArm(&arm);
     RemoveTimer();
     WaitOwnIdle();
+    if (was_faulted) phase_ = DriverPhase::Faulted;
     if (phase_ == DriverPhase::Faulted && pool_ != nullptr && pool_->HasLiveKernelArms(arms_))
       detail::LeakPinnedObject(pool_);
     else if (phase_ != DriverPhase::Faulted)
       phase_ = DriverPhase::Idle;
   }
   void OnSocketState(int fd, SocketInterest interest) noexcept {
-    if (interest == SocketInterest::None) DisarmFd(fd);
+    if (interest == SocketInterest::None && phase_ != DriverPhase::DrainingCancel &&
+        detail::IsProactorOwnerThread(proactor_, config_.subsystem_id)) {
+      DisarmFd(fd);
+    }
     auto slot = polls_.OnSocketState(fd, interest);
-    if (slot && *slot < arms_.size()) arms_[*slot].fd = fd;
+    if (!slot) {
+      if (interest == SocketInterest::None && slot.error() == Error::NotFound()) return;
+      if (phase_ != DriverPhase::DrainingCancel) RecordFault(slot.error());
+    }
+  }
+
+  void FlushReadyBatch() noexcept {
+    if (ready_count_ == 0) return;
+    const auto count = std::exchange(ready_count_, 0);
+    std::array<ares_fd_events_t, MaxSockets> local{};
+    for (std::uint16_t i = 0; i < count; ++i) local[i] = ready_[i];
+    if (auto res = core_.ProcessBatch(std::span<const ares_fd_events_t>{local.data(), count}); !res) {
+      RecordFault(res.error());
+    }
   }
 
   void Harvest() noexcept {
+    detail::ResolverPin pin{this};
     if (std::exchange(timer_fired_, false)) core_.ProcessTimeouts();
-    if (ready_count_ == 0) return;
-    const auto count = std::exchange(ready_count_, 0);
-    if (!core_.ProcessBatch(std::span<const ares_fd_events_t>{ready_.data(), count})) phase_ = DriverPhase::Faulted;
+    if (!pin.alive) return;
+    FlushReadyBatch();
   }
   [[nodiscard]] Result<void> FlushSockets() noexcept {
     if (proactor_ == nullptr) return {};
-    RetryPendingCancels();
-    auto flushed =
+    const auto retry = RetryPendingCancels();
+    const auto flushed =
         detail::FlushPollSlots(proactor_, config_.subsystem_id, &polls_, std::span{arms_}, core_.ActiveQueryCount() != 0);
-    if (!flushed) return std::unexpected(flushed.error());
-    return {};
+    if (!flushed) {
+      if (!retry && !detail::IsTransientError(retry.error())) return retry;
+      return flushed;
+    }
+    return retry;
   }
-  void ReconcileTimer() noexcept {
-    if (proactor_ == nullptr || pool_ == nullptr) return;
-    RetryPendingCancels();
-    static_cast<void>(detail::ReconcileTimers(proactor_, config_.subsystem_id, pool_->timers, core_.NextTimeout(0),
-                                              core_.ActiveQueryCount() != 0));
+  [[nodiscard]] Result<void> ReconcileTimer() noexcept {
+    if (proactor_ == nullptr || pool_ == nullptr) return {};
+    const auto retry = RetryPendingCancels();
+    const auto next = core_.NextTimeout(0);
+    const auto now_ns = detail::NowNs();
+    const auto reconciled =
+        detail::ReconcileTimers(proactor_, config_.subsystem_id, pool_->timers, next, core_.ActiveQueryCount() != 0, now_ns);
+    if (!reconciled) {
+      if (!retry && !detail::IsTransientError(retry.error())) return retry;
+      return reconciled;
+    }
+    return retry;
   }
   void RemoveTimer() noexcept {
     if (pool_ != nullptr)
@@ -458,8 +594,14 @@ class Resolver {
         if (timer.timeout_live) RequestCancelTimer(&timer);
   }
   void DisarmFd(int fd) noexcept {
-    for (auto& arm : arms_)
-      if (arm.fd == fd && arm.poll_live) RequestCancelArm(&arm);
+    for (auto& arm : arms_) {
+      if (arm.fd == fd && arm.poll_live && !arm.cancel_requested) {
+        if (auto res = detail::RequestCancelPollArm(proactor_, config_.subsystem_id, &arm);
+            !res && !detail::IsTransientError(res.error()) && phase_ != DriverPhase::DrainingCancel) {
+          RecordFault(res.error());
+        }
+      }
+    }
   }
   void RequestCancelArm(detail::PollArm* arm) noexcept {
     static_cast<void>(detail::RequestCancelPollArm(proactor_, config_.subsystem_id, arm));
@@ -467,22 +609,25 @@ class Resolver {
   void RequestCancelTimer(detail::TimerArm* timer) noexcept {
     static_cast<void>(detail::RequestCancelTimerArm(proactor_, config_.subsystem_id, timer));
   }
-  void RetryPendingCancels() noexcept {
-    if (pool_ != nullptr) {
-      static_cast<void>(detail::RetryCancels(proactor_, config_.subsystem_id, arms_, pool_->timers));
-    }
+  [[nodiscard]] Result<void> RetryPendingCancels() noexcept {
+    if (pool_ == nullptr) return {};
+    return detail::RetryCancels(proactor_, config_.subsystem_id, arms_, pool_->timers);
   }
   [[nodiscard]] bool OwnBusy() const noexcept { return pool_ != nullptr && detail::AnyArmBusy(arms_, pool_->timers); }
   void WaitOwnIdle() noexcept {
     if (proactor_ != nullptr && pool_ != nullptr &&
         !detail::DrainOwnIdle(proactor_, config_.subsystem_id, arms_, pool_->timers, Dispatcher{this})) {
-      phase_ = DriverPhase::Faulted;
+      RecordFault(Error::FromUring(uring::UringErrorCode::kDrainTimeout));
     }
   }
   void PublishCallbacks() noexcept {
-    if (pending_count_ != 0 && pool_ != nullptr) {
+    if (pending_count_ == 0 || pool_ == nullptr) return;
+    if (stepping_) {
       detail::PublishPending<MaxInflight>(pool_->pending, std::exchange(pending_count_, 0));
+      return;
     }
+    detail::StepGate gate{this, &stepping_};
+    detail::PublishPending<MaxInflight>(pool_->pending, std::exchange(pending_count_, 0));
   }
   void Finish(EndpointNode* node, bool v4, Result<DnsRecordRef> result) noexcept {
     if (node == nullptr || node->owner != this) return;
@@ -540,29 +685,42 @@ class Resolver {
 
   void FailHandle(QueryHandle handle) noexcept {
     static_cast<void>(CancelQuery(handle));
-    StepDriver();
+    if (phase_ != DriverPhase::Faulted) StepDriver();
   }
 
   [[nodiscard]] Result<void> Pump(const bool* done, QueryHandle handle, std::uint32_t timeout_ms) noexcept {
-    if (proactor_ == nullptr || done == nullptr) {
+    if (proactor_ == nullptr || pool_ == nullptr || done == nullptr) {
       static_cast<void>(CancelQuery(handle));
       return std::unexpected(Error::InvalidArgument());
     }
-    if (stepping_) return detail::RejectReentrant(CancelQuery(handle));
+    if (stepping_ || core_.InCallback()) return detail::RejectReentrant(CancelQuery(handle));
+    if (phase_ == DriverPhase::Faulted) {
+      FailHandle(handle);
+      return std::unexpected(FaultError());
+    }
+    // Drain synchronous completions already queued in `pool_->pending` before enforcing timeout_ms=0.
+    PublishCallbacks();
+    if (phase_ == DriverPhase::Faulted) {
+      FailHandle(handle);
+      return std::unexpected(FaultError());
+    }
     Dispatcher dispatcher{this};
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{timeout_ms};
     while (!*done) {
+      if (phase_ == DriverPhase::Faulted) {
+        FailHandle(handle);
+        return std::unexpected(FaultError());
+      }
       if (std::chrono::steady_clock::now() >= deadline) {
         FailHandle(handle);
         return std::unexpected(Error::Timeout());
       }
       StepDriver();
-      if (*done) break;
       if (phase_ == DriverPhase::Faulted) {
         FailHandle(handle);
-        phase_ = DriverPhase::Faulted;
-        return std::unexpected(Error::FromUring(uring::UringErrorCode::kInvalid));
+        return std::unexpected(FaultError());
       }
+      if (*done) break;
       auto remain = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - std::chrono::steady_clock::now());
       if (remain.count() < 0) remain = std::chrono::nanoseconds{0};
       auto waited = proactor_->WaitCompletions(1, remain, dispatcher);
@@ -573,6 +731,7 @@ class Resolver {
       }
     }
     if (core_.ActiveQueryCount() == 0) WaitOwnIdle();
+    if (phase_ == DriverPhase::Faulted) return std::unexpected(FaultError());
     return {};
   }
 
@@ -585,9 +744,9 @@ class Resolver {
   ResolverConfig config_{};
   std::unique_ptr<EndpointPool> pool_{};
   DriverPhase phase_{DriverPhase::Idle};
+  Error last_fault_{};
   bool timer_fired_{false};
   bool stepping_{false};
-  bool foreign_ready_{false};
   std::array<detail::PollArm, MaxSockets> arms_{};
   std::array<ares_fd_events_t, MaxSockets> ready_{};
   std::uint16_t ready_count_{0};

@@ -7,6 +7,7 @@ foreach(source IN ITEMS
   query_table_DuplicateRoute_compile_fail.cc
   record_extract_UnannotatedField_compile_fail.cc
   record_extract_WrongRrKey_compile_fail.cc
+  record_extract_UnsupportedOptKey_compile_fail.cc
   callback_table_ZeroCapacity_compile_fail.cc
   poll_table_Copy_compile_fail.cc
 )

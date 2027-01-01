@@ -204,18 +204,21 @@ int TransientNotNegativeCached() {
 int ClaimSharesNeedObserver() {
   int ring_a = 0;
   int ring_b = 0;
-  bool ready_a = false;
-  bool ready_b = true;
-  if (!cares::detail::ClaimProactor(&ring_a, 2, &ready_a)) return __LINE__;
-  if (cares::detail::ClaimProactor(&ring_a, 2, &ready_b)) return __LINE__;
-  if (cares::detail::ClaimProactor(&ring_a, 4, &ready_b)) return __LINE__;
-  ready_a = true;
-  if (!cares::detail::ClaimProactor(&ring_a, 4, &ready_b)) return __LINE__;
-  if (!cares::detail::ClaimProactor(&ring_b, 2, &ready_a)) return __LINE__;
-  cares::detail::ReleaseProactor(&ring_a, 2);
+  if (!cares::detail::ClaimProactor(&ring_a, 2, false)) return __LINE__;
+  if (cares::detail::ClaimProactor(&ring_a, 2, true)) return __LINE__;
+  if (cares::detail::ClaimProactor(&ring_a, 4, true)) return __LINE__;
+  if (!cares::detail::UpdateProactorObserver(&ring_a, 2, true)) return __LINE__;
+  if (!cares::detail::ClaimProactor(&ring_a, 4, true)) return __LINE__;
+  // Clearing an observer while a sibling shares the ring must be rejected.
+  if (cares::detail::UpdateProactorObserver(&ring_a, 2, false)) return __LINE__;
+  if (cares::detail::UpdateProactorObserver(&ring_a, 4, false)) return __LINE__;
+  if (!cares::detail::ClaimProactor(&ring_b, 2, false)) return __LINE__;
   cares::detail::ReleaseProactor(&ring_a, 4);
+  // Once sibling is gone, clearing the observer is permitted again.
+  if (!cares::detail::UpdateProactorObserver(&ring_a, 2, false)) return __LINE__;
+  cares::detail::ReleaseProactor(&ring_a, 2);
   cares::detail::ReleaseProactor(&ring_b, 2);
-  if (!cares::detail::ClaimProactor(&ring_a, 2, &ready_a)) return __LINE__;
+  if (!cares::detail::ClaimProactor(&ring_a, 2, false)) return __LINE__;
   cares::detail::ReleaseProactor(&ring_a, 2);
   return 0;
 }

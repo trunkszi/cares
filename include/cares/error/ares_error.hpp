@@ -1,12 +1,15 @@
 #pragma once
 #include <ares.h>
+#include <string.h>
 
+#include <array>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <expected>
 #include <optional>
 #include <string_view>
+#include <type_traits>
 #include <uring/error/uring_error.hpp>
 #include <utility>
 
@@ -194,15 +197,37 @@ constexpr Error Error::NotFound() noexcept { return FromAres(ARES_ENOTFOUND); }
 constexpr Error Error::BadName() noexcept { return FromAres(ARES_EBADNAME); }
 constexpr Error Error::BadResponse() noexcept { return FromAres(ARES_EBADRESP); }
 constexpr Error Error::Timeout() noexcept { return FromAres(ARES_ETIMEOUT); }
+namespace detail {
+
+[[nodiscard]] inline std::string_view FormatStrerrorResult(const char* res, std::array<char, 128>&) noexcept {
+  return (res != nullptr && res[0] != '\0') ? std::string_view{res} : std::string_view{"unknown error"};
+}
+
+[[nodiscard]] inline std::string_view FormatStrerrorResult(int res, std::array<char, 128>& buf) noexcept {
+  if (res == 0 && buf[0] != '\0') {
+    buf.back() = '\0';
+    return std::string_view{buf.data()};
+  }
+  return "unknown error";
+}
+
+[[nodiscard]] inline std::string_view FormatErrnoMessage(int err_no) noexcept {
+  thread_local std::array<char, 128> buf{};
+  buf[0] = '\0';
+  return FormatStrerrorResult(::strerror_r(err_no, buf.data(), buf.size()), buf);
+}
+
+}  // namespace detail
+
 inline std::string_view Error::Message() const noexcept {
   if (IsOk()) return "success";
   if (source == ErrorSource::Ares) return ares_strerror(raw_code);
   if (source == ErrorSource::System) {
-    if (raw_code > 0) return std::strerror(raw_code);
+    if (raw_code > 0) return detail::FormatErrnoMessage(raw_code);
     return "invalid argument";
   }
   if (source == ErrorSource::Uring) {
-    if (raw_code > 0 && raw_code <= 133) return std::strerror(raw_code);
+    if (raw_code > 0 && raw_code <= 133) return detail::FormatErrnoMessage(raw_code);
     return uring::ErrorName(static_cast<uring::UringErrorCode>(raw_code));
   }
   if (category == ErrorCategory::ResourceExhausted) return "capacity exhausted";

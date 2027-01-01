@@ -9,6 +9,8 @@
 #include <cstring>
 #include <ctime>
 #include <format>
+#include <memory>
+#include <optional>
 
 namespace {
 
@@ -208,12 +210,150 @@ int MoveKeepsSocketBridge() {
   return 0;
 }
 
+// Regression: 100+ consecutive failing submits must leave ActiveQueryCount() == 0 and allow subsequent valid queries.
+int ConsecutiveFailingSubmitsNoLeak() {
+  auto channel = cares::ChannelCore<>::Create(Blackhole());
+  if (!channel) return __LINE__;
+  DnsCapture capture;
+  for (int i = 0; i < 120; ++i) {
+    // Invalid DnsClass/DnsType (0) triggers synchronous ARES_EFORMERR in c-ares; ".onion" triggers sync ARES_ENOTFOUND.
+    if (i % 3 == 0) {
+      static_cast<void>(
+          channel->SubmitQuery("bad.example", static_cast<cares::DnsClass>(0), static_cast<cares::DnsType>(0), DnsCb(capture)));
+    } else if (i % 3 == 1) {
+      static_cast<void>(channel->SubmitSearch("blocked.onion", cares::DnsClass::IN, cares::DnsType::A, DnsCb(capture)));
+    } else {
+      static_cast<void>(channel->SubmitQuery("bad..label.example", cares::DnsClass::IN, cares::DnsType::A, DnsCb(capture)));
+    }
+    if (channel->ActiveQueryCount() != 0) return __LINE__;
+  }
+  if (capture.calls < 120) return __LINE__;
+
+  // Verify subsequent valid query succeeds and occupies exactly 1 slot.
+  DnsCapture valid;
+  auto handle = channel->SubmitQuery("valid.invalid", cares::DnsClass::IN, cares::DnsType::A, DnsCb(valid));
+  if (!handle || channel->ActiveQueryCount() != 1) return __LINE__;
+  channel->CancelAll();
+  if (channel->ActiveQueryCount() != 0 || valid.calls != 1 || !valid.error.IsCancelled()) return __LINE__;
+  return 0;
+}
+
+// Regression: reentrant Destroy/CancelAll/Reinit inside synchronous Submit* callbacks must not UAF or corrupt c-ares.
+int ReentrantCallbackGuardsSafe() {
+  // 1. Reentrant Reinit rejected and CancelAll deferred safely inside synchronous callback.
+  {
+    auto channel = cares::ChannelCore<>::Create(Blackhole());
+    if (!channel) return __LINE__;
+    DnsCapture pending;
+    auto live = channel->SubmitQuery("pending.invalid", cares::DnsClass::IN, cares::DnsType::A, DnsCb(pending));
+    if (!live || channel->ActiveQueryCount() != 1) return __LINE__;
+    struct ReenterOps {
+      cares::ChannelCore<>* ch{nullptr};
+      bool reinit_rejected{false};
+      bool saw_in_cb{false};
+      void OnDns(cares::Result<cares::DnsRecordRef>) noexcept {
+        saw_in_cb = ch->InCallback();
+        auto reinit = ch->Reinit();
+        reinit_rejected = !reinit.has_value();
+        ch->CancelAll();
+      }
+    } ops{&*channel};
+    static_cast<void>(
+        channel->SubmitQuery("reenter.onion", cares::DnsClass::IN, cares::DnsType::A, uarch::bind<&ReenterOps::OnDns>(ops)));
+    if (!ops.saw_in_cb || !ops.reinit_rejected) return __LINE__;
+    if (channel->ActiveQueryCount() != 0 || pending.calls != 1 || !pending.error.IsCancelled()) return __LINE__;
+  }
+
+  // 2. Reentrant Destroy() inside synchronous callback defers ares_destroy until c-ares unwinds.
+  {
+    auto channel = cares::ChannelCore<>::Create(Blackhole());
+    if (!channel) return __LINE__;
+    struct ReenterDestroy {
+      cares::ChannelCore<>* ch{nullptr};
+      bool ran{false};
+      void OnDns(cares::Result<cares::DnsRecordRef>) noexcept {
+        ran = true;
+        ch->Destroy();
+      }
+    } killer{&*channel};
+    static_cast<void>(channel->SubmitQuery("destroy.onion", cares::DnsClass::IN, cares::DnsType::A,
+                                           uarch::bind<&ReenterDestroy::OnDns>(killer)));
+    if (!killer.ran || channel->Raw() != nullptr) return __LINE__;
+  }
+
+  // 3. Reentrant ~ChannelCore() via optional::reset() hands ownership to AresScope without UAF or leak.
+  {
+    auto made = cares::ChannelCore<>::Create(Blackhole());
+    if (!made) return __LINE__;
+    std::optional<cares::ChannelCore<>> owned{std::move(*made)};
+    struct ReenterReset {
+      std::optional<cares::ChannelCore<>>* slot{nullptr};
+      bool ran{false};
+      void OnDns(cares::Result<cares::DnsRecordRef>) noexcept {
+        ran = true;
+        slot->reset();
+      }
+    } killer{&owned};
+    static_cast<void>(
+        owned->SubmitQuery("reset.onion", cares::DnsClass::IN, cares::DnsType::A, uarch::bind<&ReenterReset::OnDns>(killer)));
+    if (!killer.ran || owned.has_value()) return __LINE__;
+  }
+
+  // 4. Deferred CancelAll whose ARES_ECANCELLED callback destroys the ChannelCore must not UAF in ~AresScope().
+  {
+    auto made = cares::ChannelCore<>::Create(Blackhole());
+    if (!made) return __LINE__;
+    std::optional<cares::ChannelCore<>> owned{std::move(*made)};
+    struct CancelKiller {
+      std::optional<cares::ChannelCore<>>* slot{nullptr};
+      bool cancelled{false};
+      void OnPending(cares::Result<cares::DnsRecordRef> res) noexcept {
+        cancelled = !res.has_value() && res.error().IsCancelled();
+        slot->reset();
+      }
+      void OnTrigger(cares::Result<cares::DnsRecordRef>) const noexcept {
+        if (slot->has_value()) (*slot)->CancelAll();
+      }
+    } killer{&owned};
+    auto live = owned->SubmitQuery("cancel-destroy.invalid", cares::DnsClass::IN, cares::DnsType::A,
+                                   uarch::bind<&CancelKiller::OnPending>(killer));
+    if (!live) return __LINE__;
+    static_cast<void>(owned->SubmitQuery("trigger-cancel.onion", cares::DnsClass::IN, cares::DnsType::A,
+                                         uarch::bind<&CancelKiller::OnTrigger>(killer)));
+    if (!killer.cancelled || owned.has_value()) return __LINE__;
+  }
+
+  // 5. Synchronous callback moving *this into a new ChannelCore and freeing the old object must not UAF in FinishStatus.
+  {
+    auto made = cares::ChannelCore<>::Create(Blackhole());
+    if (!made) return __LINE__;
+    auto src = std::make_unique<cares::ChannelCore<>>(std::move(*made));
+    std::optional<cares::ChannelCore<>> dest;
+    struct MoveOwner {
+      std::unique_ptr<cares::ChannelCore<>>* from{nullptr};
+      std::optional<cares::ChannelCore<>>* to{nullptr};
+      bool ran{false};
+      void OnDns(cares::Result<cares::DnsRecordRef>) noexcept {
+        ran = true;
+        to->emplace(std::move(**from));
+        from->reset();
+      }
+    } mover{&src, &dest};
+    auto res =
+        src->SubmitQuery("move-owner.onion", cares::DnsClass::IN, cares::DnsType::A, uarch::bind<&MoveOwner::OnDns>(mover));
+    if (!mover.ran || src != nullptr || !dest.has_value() || !res.has_value()) return __LINE__;
+    if (dest->ActiveQueryCount() != 0) return __LINE__;
+  }
+  return 0;
+}
+
 }  // namespace
 
 int main() {
-  const std::array<int, 10> tests{{FromSystemOneLiveChannel(), CreateSetsListedServers(), SubmitQueryCancelCompletes(),
+  const std::array<int, 12> tests{{FromSystemOneLiveChannel(), CreateSetsListedServers(), SubmitQueryCancelCompletes(),
                                    CancelOneSiblingCompletes(), BatchSkipsNonFd(), TimeoutRespectsCap(), ReinitKeepsChannel(),
-                                   DestroyRejectsSubmit(), EmptyResolvRejects(), MoveKeepsSocketBridge()}};
+                                   DestroyRejectsSubmit(), EmptyResolvRejects(), MoveKeepsSocketBridge(),
+                                   ConsecutiveFailingSubmitsNoLeak(), ReentrantCallbackGuardsSafe()}};
   for (int line : tests) {
     if (line != 0) {
       std::fprintf(stderr, "channel_core_test failed at line %d\n", line);

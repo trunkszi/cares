@@ -1,4 +1,4 @@
-/** @file @brief Preallocated poll slots addressed by one Bitmap64. */
+/** @file @brief Preallocated poll slots addressed by Bitmap64 masks with full-int FD storage and quarantine. */
 #pragma once
 
 #include <array>
@@ -23,17 +23,16 @@ enum class PollPhase : std::uint8_t {
 };
 
 /**
- * @brief One poll slot in a single reflected word.
- * `fd_bits` is 16 bits because the descriptor stored for c-ares fits in that field.
+ * @brief One poll slot state in a single reflected 64-bit word.
+ * File descriptors are stored as full `int` values in a parallel array to avoid 16-bit FD truncation.
  * Generation occupies the top 32 bits, the same place `uring::TokenSpec` keeps it.
  */
 struct PollSlotSpec {
   using Word = std::uint64_t;
-  std::uint16_t fd_bits[[= uarch::bits::Field{0, 16}]];
-  SocketInterest desired[[= uarch::bits::Field{16, 2}]];
-  SocketInterest armed[[= uarch::bits::Field{18, 2}]];
-  PollPhase phase[[= uarch::bits::Field{20, 3}]];
-  bool in_use[[= uarch::bits::Flag{23}]];
+  SocketInterest desired[[= uarch::bits::Field{0, 2}]];
+  SocketInterest armed[[= uarch::bits::Field{2, 2}]];
+  PollPhase phase[[= uarch::bits::Field{4, 3}]];
+  bool in_use[[= uarch::bits::Flag{7}]];
   std::uint32_t generation[[= uarch::bits::Field{32, 32}]];
 };
 using PollSlotWord = uarch::BitWord<PollSlotSpec>;
@@ -53,7 +52,6 @@ namespace detail {
 // Field splices stay in non-template functions. Inside a class template, GCC
 // treats the same splice as an immediate-escalating expression and rejects a runtime call.
 [[nodiscard]] inline constexpr bool InUse(PollSlotWord word) noexcept { return word.test<^^PollSlotSpec::in_use>(); }
-[[nodiscard]] inline constexpr std::uint16_t FdBits(PollSlotWord word) noexcept { return word.get<^^PollSlotSpec::fd_bits>(); }
 [[nodiscard]] inline constexpr std::uint32_t Generation(PollSlotWord word) noexcept {
   return word.get<^^PollSlotSpec::generation>();
 }
@@ -66,9 +64,8 @@ namespace detail {
   return word;
 }
 
-[[nodiscard]] inline constexpr PollSlotWord StoreOpen(PollSlotWord word, std::uint16_t fd, SocketInterest interest) noexcept {
+[[nodiscard]] inline constexpr PollSlotWord StoreOpen(PollSlotWord word, SocketInterest interest) noexcept {
   word = BumpGeneration(word);
-  word = word.with<^^PollSlotSpec::fd_bits>(fd);
   word = word.with<^^PollSlotSpec::desired>(interest);
   word = word.with<^^PollSlotSpec::armed>(SocketInterest::None);
   word = word.with<^^PollSlotSpec::phase>(PollPhase::Idle);
@@ -86,8 +83,7 @@ namespace detail {
   word = word.with<^^PollSlotSpec::phase>(PollPhase::Closing);
   word = word.with<^^PollSlotSpec::in_use>(false);
   word = word.with<^^PollSlotSpec::desired>(SocketInterest::None);
-  word = word.with<^^PollSlotSpec::armed>(SocketInterest::None);
-  return word.with<^^PollSlotSpec::fd_bits>(static_cast<std::uint16_t>(0));
+  return word.with<^^PollSlotSpec::armed>(SocketInterest::None);
 }
 
 [[nodiscard]] inline constexpr PollSlotWord StoreDesired(PollSlotWord word, SocketInterest interest) noexcept {
@@ -109,8 +105,8 @@ class PollTable {
   static_assert(MaxSockets > 0 && MaxSockets <= 64);
 
  public:
-  constexpr PollTable() noexcept = default;
-  explicit constexpr PollTable(std::uint8_t subsystem_id) noexcept : subsystem_id_(subsystem_id) {}
+  constexpr PollTable() noexcept { fds_.fill(-1); }
+  explicit constexpr PollTable(std::uint8_t subsystem_id) noexcept : subsystem_id_(subsystem_id) { fds_.fill(-1); }
   constexpr void SetSubsystemId(std::uint8_t subsystem_id) noexcept { subsystem_id_ = subsystem_id; }
   [[nodiscard]] constexpr std::uint8_t SubsystemId() const noexcept { return subsystem_id_; }
   PollTable(const PollTable&) = delete ("PollTable slots are not copyable");
@@ -119,18 +115,16 @@ class PollTable {
   constexpr PollTable& operator=(PollTable&&) noexcept = default;
 
   [[nodiscard]] constexpr Result<std::uint16_t> OnSocketState(int fd, SocketInterest interest) noexcept {
-    if (uarch::unlikely(fd < 0 || static_cast<unsigned>(fd) > 0xffffu)) {
+    if (uarch::unlikely(fd < 0)) {
       uarch::cold_path();
       return std::unexpected(Error::InvalidArgument());
     }
-    const auto fd_bits = static_cast<std::uint16_t>(fd);
     auto scan = active_mask_;
     while (const auto bit = scan.lowest_one()) {
       scan = scan.clear(*bit);
       if (*bit >= MaxSockets) break;
-      auto word = slots_[*bit];
-      if (!detail::InUse(word) || detail::FdBits(word) != fd_bits) continue;
       const auto slot = static_cast<std::uint16_t>(*bit);
+      if (!detail::InUse(slots_[slot]) || fds_[slot] != fd) continue;
       if (interest == SocketInterest::None)
         MarkClosed(slot);
       else
@@ -138,49 +132,72 @@ class PollTable {
       return detail::SlotOk(slot);
     }
     if (interest == SocketInterest::None) return std::unexpected(Error::NotFound());
-    return Acquire(fd_bits, interest);
+    return Acquire(fd, interest);
   }
 
   [[nodiscard]] constexpr uarch::Bitmap64 DirtyMask() const noexcept { return dirty_mask_; }
   [[nodiscard]] constexpr uarch::Bitmap64 ActiveMask() const noexcept { return active_mask_; }
+  [[nodiscard]] constexpr uarch::Bitmap64 QuarantinedMask() const noexcept { return quarantined_mask_; }
 
   [[nodiscard]] constexpr PollSlotWord SlotAt(std::uint16_t slot) const noexcept {
     if (slot >= MaxSockets) return {};
     return slots_[slot];
   }
 
+  [[nodiscard]] constexpr int FdAt(std::uint16_t slot) const noexcept {
+    if (slot >= MaxSockets || !detail::InUse(slots_[slot])) return -1;
+    return fds_[slot];
+  }
+
   constexpr void MarkArmed(std::uint16_t slot, SocketInterest armed) noexcept {
     if (slot >= MaxSockets || !detail::InUse(slots_[slot])) return;
     slots_[slot] = detail::StoreArmed(slots_[slot], armed);
     dirty_mask_ = dirty_mask_.clear(slot);
+    quarantined_mask_ = quarantined_mask_.set(slot);
+  }
+
+  /** @brief Releases slot quarantine once all kernel poll/remove CQEs for this slot have settled. */
+  constexpr void MarkIdle(std::uint16_t slot) noexcept {
+    if (slot >= MaxSockets) return;
+    quarantined_mask_ = quarantined_mask_.clear(slot);
   }
 
   constexpr void MarkClosed(std::uint16_t slot) noexcept {
     if (slot >= MaxSockets || !detail::InUse(slots_[slot])) return;
     slots_[slot] = detail::StoreClosed(slots_[slot]);
+    fds_[slot] = -1;
     active_mask_ = active_mask_.clear(slot);
     dirty_mask_ = dirty_mask_.clear(slot);
   }
 
+  [[nodiscard]] constexpr bool DecodePollCqe(std::uint16_t slot, std::uint32_t generation, std::int32_t cqe_res,
+                                             ares_fd_events_t& out) const noexcept {
+    if (slot >= MaxSockets) return false;
+    const auto word = slots_[slot];
+    if (!detail::InUse(word) || detail::Generation(word) != generation) return false;
+    const auto revents = cqe_res < 0 ? kPollErr : static_cast<std::uint32_t>(cqe_res);
+    constexpr auto kReadFlag = static_cast<unsigned>(std::to_underlying(ARES_FD_EVENT_READ));
+    constexpr auto kWriteFlag = static_cast<unsigned>(std::to_underlying(ARES_FD_EVENT_WRITE));
+    const unsigned read_bit = (revents & (kPollIn | kPollErr | kPollHup | kPollNval)) != 0 ? kReadFlag : 0u;
+    const unsigned write_bit = (revents & kPollOut) != 0 ? kWriteFlag : 0u;
+    out.fd = static_cast<ares_socket_t>(fds_[slot]);
+    out.events = read_bit | write_bit;
+    return true;
+  }
+
   [[nodiscard]] constexpr std::optional<ares_fd_events_t> OnPollCqe(std::uint16_t slot, std::uint32_t generation,
                                                                     std::int32_t cqe_res) noexcept {
-    if (slot >= MaxSockets) return std::nullopt;
-    const auto word = slots_[slot];
-    if (!detail::InUse(word) || detail::Generation(word) != generation) return std::nullopt;
-    const auto revents = cqe_res < 0 ? kPollErr : static_cast<std::uint32_t>(cqe_res);
     ares_fd_events_t event{};
-    event.fd = static_cast<ares_socket_t>(detail::FdBits(word));
-    if ((revents & (kPollIn | kPollErr | kPollHup | kPollNval)) != 0) {
-      event.events |= static_cast<unsigned>(std::to_underlying(ARES_FD_EVENT_READ));
-    }
-    if ((revents & kPollOut) != 0) event.events |= static_cast<unsigned>(std::to_underlying(ARES_FD_EVENT_WRITE));
+    if (!DecodePollCqe(slot, generation, cqe_res, event)) return std::nullopt;
     return event;
   }
 
   constexpr void ClearAll() noexcept {
     slots_.fill(PollSlotWord{});
+    fds_.fill(-1);
     active_mask_ = {};
     dirty_mask_ = {};
+    quarantined_mask_ = {};
   }
 
   /** @brief Token for an in-use slot. Generation sits in bits 32..63 via `uring::MakeToken`. */
@@ -206,14 +223,15 @@ class PollTable {
     return ~uarch::Bitmap64::from_raw((std::uint64_t{1} << MaxSockets) - 1u);
   }
 
-  [[nodiscard]] constexpr Result<std::uint16_t> Acquire(std::uint16_t fd_bits, SocketInterest interest) noexcept {
-    const auto index = (active_mask_ | InvalidMask()).lowest_zero();
+  [[nodiscard]] constexpr Result<std::uint16_t> Acquire(int fd, SocketInterest interest) noexcept {
+    const auto index = (active_mask_ | quarantined_mask_ | InvalidMask()).lowest_zero();
     if (uarch::unlikely(!index.has_value() || *index >= MaxSockets)) {
       uarch::cold_path();
       return std::unexpected(Error::CapacityExhausted());
     }
     const auto slot = static_cast<std::uint16_t>(*index);
-    slots_[slot] = detail::StoreOpen(slots_[slot], fd_bits, interest);
+    slots_[slot] = detail::StoreOpen(slots_[slot], interest);
+    fds_[slot] = fd;
     active_mask_ = active_mask_.set(*index);
     dirty_mask_ = dirty_mask_.set(*index);
     return detail::SlotOk(slot);
@@ -225,8 +243,10 @@ class PollTable {
   }
 
   std::array<PollSlotWord, MaxSockets> slots_{};
+  std::array<int, MaxSockets> fds_{};
   uarch::Bitmap64 active_mask_{};
   uarch::Bitmap64 dirty_mask_{};
+  uarch::Bitmap64 quarantined_mask_{};
   std::uint8_t subsystem_id_{kPollSubsystemId};
 };
 

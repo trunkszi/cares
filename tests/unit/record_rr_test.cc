@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <string_view>
 #include <variant>
 
@@ -316,13 +317,59 @@ template <std::size_t N>
   return true;
 }
 
+// Regression: TxtBuffer stays inline up to 256B and grows geometrically across multi-KiB appends.
+[[nodiscard]] bool TxtBufferGeometricAppend() noexcept {
+  TxtBuffer buf;
+  std::array<unsigned char, 255> chunk{};
+  for (std::size_t i = 0; i < chunk.size(); ++i) chunk[i] = static_cast<unsigned char>('a' + (i % 26u));
+
+  // Inline fast path: <= 256B uses zero heap allocations.
+  if (!buf.Append(std::span<const unsigned char>{chunk.data(), 128})) return false;
+  if (!buf.Append(std::span<const unsigned char>{chunk.data() + 128, 127})) return false;
+  if (buf.size() != 255 || buf.Capacity() != TxtBuffer::kInline) return false;
+  const unsigned char one = 'Z';
+  if (!buf.Append(std::span<const unsigned char>{&one, 1})) return false;
+  if (buf.size() != 256 || buf.Capacity() != TxtBuffer::kInline) return false;
+
+  // Spill beyond 256B and verify geometric (>= 2x) capacity growth over 64 chunks (~16 KiB).
+  std::size_t growth_events = 0;
+  std::size_t prev_cap = buf.Capacity();
+  for (std::size_t c = 0; c < 64; ++c) {
+    if (!buf.Append(chunk)) return false;
+    if (buf.Capacity() != prev_cap) {
+      if (buf.Capacity() < prev_cap * 2u) return false;
+      prev_cap = buf.Capacity();
+      ++growth_events;
+    }
+  }
+  const std::size_t expected_size = 256u + 64u * 255u;
+  if (buf.size() != expected_size || buf.Capacity() < expected_size) return false;
+  if (growth_events > 8u) return false;
+  if (buf.View()[255] != 'Z') return false;
+  for (std::size_t c = 0; c < 64; ++c) {
+    const auto slice = buf.View().substr(256u + c * 255u, 255u);
+    if (std::memcmp(slice.data(), chunk.data(), 255u) != 0) return false;
+  }
+
+  // Overflow guard on AppendTxtChunk must reject huge chunk_len without wrapping size_t.
+  const auto overflow = AppendTxtChunk(buf, chunk.data(), std::numeric_limits<std::size_t>::max());
+  if (overflow.has_value() || overflow.error() != Error::BadResponse()) return false;
+
+  // Move preserves heap buffer and capacity cleanly.
+  TxtBuffer moved = std::move(buf);
+  if (!buf.empty() || moved.size() != expected_size || moved.Capacity() != prev_cap) {  // NOLINT(bugprone-use-after-move)
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 }  // namespace cares
 
 int main() {
   if (ares_library_init(ARES_LIB_INIT_ALL) != ARES_SUCCESS) return 1;
-  const bool ok =
-      cares::CoreRrsWireRoundTrip() && cares::ExtendedRrsAndEdnsRoundTrip() && cares::GoldenWirePacketParseAAndAaaa();
+  const bool ok = cares::CoreRrsWireRoundTrip() && cares::ExtendedRrsAndEdnsRoundTrip() &&
+                  cares::GoldenWirePacketParseAAndAaaa() && cares::TxtBufferGeometricAppend();
   ares_library_cleanup();
   return ok ? 0 : 1;
 }

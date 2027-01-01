@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <span>
 #include <string_view>
 #include <type_traits>
@@ -75,7 +76,7 @@ struct MxRecord {
   friend constexpr bool operator==(const MxRecord&, const MxRecord&) noexcept = default;
 };
 
-/** @brief Move-only TXT payload. 256 bytes stay inline; a larger value uses one calloc buffer. */
+/** @brief Move-only TXT payload. 256 bytes stay inline; larger payloads grow geometrically on the heap. */
 class TxtBuffer {
  public:
   static constexpr std::size_t kInline = 256;
@@ -83,23 +84,26 @@ class TxtBuffer {
   constexpr TxtBuffer() noexcept = default;
   TxtBuffer(const TxtBuffer&) = delete ("TXT bytes are move-only");
   TxtBuffer& operator=(const TxtBuffer&) = delete ("TXT bytes are move-only");
-  TxtBuffer(TxtBuffer&& other) noexcept : size_(other.size_), heap_(other.heap_) {
+  TxtBuffer(TxtBuffer&& other) noexcept : size_(other.size_), capacity_(other.capacity_), heap_(other.heap_) {
     if (heap_ == nullptr) {
       for (std::size_t i = 0; i < size_; ++i) inline_[i] = other.inline_[i];
     }
     other.heap_ = nullptr;
     other.size_ = 0;
+    other.capacity_ = 0;
   }
   TxtBuffer& operator=(TxtBuffer&& other) noexcept {
     if (this == &other) return *this;
     std::free(heap_);
     heap_ = other.heap_;
     size_ = other.size_;
+    capacity_ = other.capacity_;
     if (heap_ == nullptr) {
       for (std::size_t i = 0; i < size_; ++i) inline_[i] = other.inline_[i];
     }
     other.heap_ = nullptr;
     other.size_ = 0;
+    other.capacity_ = 0;
     return *this;
   }
   constexpr ~TxtBuffer() noexcept {
@@ -114,40 +118,70 @@ class TxtBuffer {
     return out;
   }
   [[nodiscard]] Result<void> Assign(std::string_view text) noexcept {
-    std::free(heap_);
-    heap_ = nullptr;
-    size_ = 0;
     if (text.size() <= kInline) {
+      std::free(heap_);
+      heap_ = nullptr;
+      capacity_ = 0;
       for (std::size_t i = 0; i < text.size(); ++i) inline_[i] = text[i];
       size_ = text.size();
       return {};
     }
-    auto* buf = static_cast<char*>(std::calloc(text.size(), 1));
+    if (heap_ != nullptr && text.size() <= capacity_) {
+      std::memcpy(heap_, text.data(), text.size());
+      size_ = text.size();
+      return {};
+    }
+    auto* buf = static_cast<char*>(std::malloc(text.size()));
     if (buf == nullptr) return std::unexpected(Error::CapacityExhausted());
     std::memcpy(buf, text.data(), text.size());
+    std::free(heap_);
     heap_ = buf;
+    capacity_ = text.size();
     size_ = text.size();
     return {};
   }
   [[nodiscard]] Result<void> Append(std::span<const unsigned char> chunk) noexcept {
     if (chunk.empty()) return {};
+    if (chunk.size() > std::numeric_limits<std::size_t>::max() - size_) {
+      return std::unexpected(Error::CapacityExhausted());
+    }
     const std::size_t next = size_ + chunk.size();
     if (heap_ == nullptr && next <= kInline) {
-      for (std::size_t i = 0; i < chunk.size(); ++i) inline_[size_ + i] = static_cast<char>(chunk[i]);
+      std::memcpy(inline_.data() + size_, chunk.data(), chunk.size());
       size_ = next;
       return {};
     }
-    auto* buf = static_cast<char*>(std::calloc(next, 1));
-    if (buf == nullptr) return std::unexpected(Error::CapacityExhausted());
-    if (size_ != 0) std::memcpy(buf, data(), size_);
+    if (heap_ != nullptr && next <= capacity_) {
+      std::memcpy(heap_ + size_, chunk.data(), chunk.size());
+      size_ = next;
+      return {};
+    }
+    std::size_t new_cap = capacity_ == 0 ? kInline * 2u : capacity_;
+    while (new_cap < next) {
+      if (new_cap > std::numeric_limits<std::size_t>::max() / 2u) {
+        new_cap = next;
+        break;
+      }
+      new_cap *= 2u;
+    }
+    char* buf = nullptr;
+    if (heap_ != nullptr) {
+      buf = static_cast<char*>(std::realloc(heap_, new_cap));
+      if (buf == nullptr) return std::unexpected(Error::CapacityExhausted());
+    } else {
+      buf = static_cast<char*>(std::malloc(new_cap));
+      if (buf == nullptr) return std::unexpected(Error::CapacityExhausted());
+      if (size_ != 0) std::memcpy(buf, inline_.data(), size_);
+    }
     std::memcpy(buf + size_, chunk.data(), chunk.size());
-    std::free(heap_);
     heap_ = buf;
+    capacity_ = new_cap;
     size_ = next;
     return {};
   }
   [[nodiscard]] constexpr const char* data() const noexcept { return heap_ != nullptr ? heap_ : inline_.data(); }
   [[nodiscard]] constexpr std::size_t size() const noexcept { return size_; }
+  [[nodiscard]] constexpr std::size_t Capacity() const noexcept { return heap_ != nullptr ? capacity_ : kInline; }
   [[nodiscard]] constexpr bool empty() const noexcept { return size_ == 0; }
   [[nodiscard]] constexpr char front() const noexcept { return data()[0]; }
   [[nodiscard]] constexpr char back() const noexcept { return data()[size_ - 1]; }
@@ -158,6 +192,7 @@ class TxtBuffer {
  private:
   std::array<char, kInline> inline_{};
   std::size_t size_{0};
+  std::size_t capacity_{0};
   char* heap_{nullptr};
 };
 
@@ -184,7 +219,8 @@ struct TxtRecord {
 };
 
 [[nodiscard]] inline Result<void> AppendTxtChunk(TxtBuffer& text, const unsigned char* chunk, std::size_t chunk_len) noexcept {
-  if ((chunk == nullptr && chunk_len > 0) || text.size() + chunk_len > TxtRecord::kMaxBytes) {
+  if ((chunk == nullptr && chunk_len > 0) || chunk_len > TxtRecord::kMaxBytes ||
+      text.size() > TxtRecord::kMaxBytes - chunk_len) {
     return std::unexpected(Error::BadResponse());
   }
   if (chunk_len == 0) return {};
@@ -498,15 +534,14 @@ concept DnsRecordStruct =
       return key == ARES_RR_NAPTR_ORDER || key == ARES_RR_NAPTR_PREFERENCE || key == ARES_RR_NAPTR_FLAGS ||
              key == ARES_RR_NAPTR_SERVICES || key == ARES_RR_NAPTR_REGEXP || key == ARES_RR_NAPTR_REPLACEMENT;
     case DnsType::OPT:
-      return key == ARES_RR_OPT_UDP_SIZE || key == ARES_RR_OPT_VERSION || key == ARES_RR_OPT_FLAGS ||
-             key == ARES_RR_OPT_OPTIONS;
+      return key == ARES_RR_OPT_UDP_SIZE || key == ARES_RR_OPT_VERSION || key == ARES_RR_OPT_FLAGS;
     case DnsType::TLSA:
       return key == ARES_RR_TLSA_CERT_USAGE || key == ARES_RR_TLSA_SELECTOR || key == ARES_RR_TLSA_MATCH ||
              key == ARES_RR_TLSA_DATA;
     case DnsType::SVCB:
-      return key == ARES_RR_SVCB_PRIORITY || key == ARES_RR_SVCB_TARGET || key == ARES_RR_SVCB_PARAMS;
+      return key == ARES_RR_SVCB_PRIORITY || key == ARES_RR_SVCB_TARGET;
     case DnsType::HTTPS:
-      return key == ARES_RR_HTTPS_PRIORITY || key == ARES_RR_HTTPS_TARGET || key == ARES_RR_HTTPS_PARAMS;
+      return key == ARES_RR_HTTPS_PRIORITY || key == ARES_RR_HTTPS_TARGET;
     case DnsType::URI:
       return key == ARES_RR_URI_PRIORITY || key == ARES_RR_URI_WEIGHT || key == ARES_RR_URI_TARGET;
     case DnsType::CAA:

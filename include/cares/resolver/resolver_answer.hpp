@@ -86,26 +86,43 @@ inline void RememberAnswers(Node* node, const DnsRecordRef& record, IpFamily fam
   OrderAnswers(node);
 }
 
-template <std::size_t MaxSockets>
+struct NoopFlush {};
+
+template <std::size_t MaxSockets, typename FlushFn = NoopFlush>
 [[nodiscard]] inline std::uint16_t HandlePollCqe(std::span<PollArm, MaxSockets> arms, PollTable<MaxSockets>* polls,
                                                  std::span<ares_fd_events_t, MaxSockets> ready, std::uint16_t ready_count,
-                                                 uring::UserDataToken token, std::int32_t result) noexcept {
+                                                 uring::UserDataToken token, std::int32_t result,
+                                                 FlushFn&& flush = {}) noexcept {
   for (std::uint16_t slot = 0; slot < arms.size(); ++slot) {
     auto& arm = arms[slot];
     if (arm.remove_live && arm.remove.raw() != 0 && SameToken(token, arm.remove)) {
       arm.remove_live = false;
+      if (!arm.poll_live && !arm.cancel_retry && polls != nullptr) polls->MarkIdle(slot);
       return ready_count;
     }
     if (!arm.poll_live || arm.poll.raw() == 0 || !SameToken(token, arm.poll)) continue;
-    const bool was_cancelled = arm.cancel_requested || result == -ECANCELED;
+    const bool deliver = static_cast<bool>(!arm.cancel_requested) & static_cast<bool>(result != -ECANCELED);
     arm.poll_live = false;
     arm.cancel_requested = false;
     arm.cancel_retry = false;
-    if (!was_cancelled && polls != nullptr) {
-      if (auto event = polls->OnPollCqe(slot, arm.generation, result); event && ready_count < ready.size()) {
-        ready[ready_count].fd = event->fd;
-        ready[ready_count].events = event->events;
-        ++ready_count;
+    if (polls != nullptr) {
+      if (!arm.remove_live) polls->MarkIdle(slot);
+      ares_fd_events_t event{};
+      if (deliver && polls->DecodePollCqe(slot, arm.generation, result, event)) {
+        if constexpr (!std::is_same_v<std::remove_cvref_t<FlushFn>, NoopFlush>) {
+          if (ready_count >= ready.size()) {
+            if constexpr (std::is_void_v<decltype(flush(std::span<const ares_fd_events_t>{ready.data(), ready_count}))>) {
+              flush(std::span<const ares_fd_events_t>{ready.data(), ready_count});
+            } else if (!flush(std::span<const ares_fd_events_t>{ready.data(), ready_count})) {
+              return 0;
+            }
+            ready_count = 0;
+          }
+        }
+        if (ready_count < ready.size()) {
+          ready[ready_count] = event;
+          ++ready_count;
+        }
       }
     }
     return ready_count;
@@ -205,13 +222,35 @@ inline void OrderAnswers(Node* node) noexcept {
   }
 }
 
+struct ResolverPin {
+  const void* resolver{nullptr};
+  bool alive{true};
+  ResolverPin* prev{nullptr};
+  explicit ResolverPin(const void* owner) noexcept : resolver(owner), prev(Stack()) { Stack() = this; }
+  ~ResolverPin() { Stack() = prev; }
+  ResolverPin(const ResolverPin&) = delete ("resolver pin is a stack link");
+  ResolverPin& operator=(const ResolverPin&) = delete ("resolver pin is a stack link");
+
+  [[nodiscard]] static ResolverPin*& Stack() noexcept {
+    thread_local ResolverPin* top = nullptr;
+    return top;
+  }
+};
+
+inline void NoteResolverDestroyed(const void* resolver) noexcept {
+  for (ResolverPin* pin = ResolverPin::Stack(); pin != nullptr; pin = pin->prev) {
+    if (pin->resolver == resolver) pin->alive = false;
+  }
+}
+
 struct StepGate {
+  ResolverPin pin;
   bool* flag{nullptr};
-  explicit StepGate(bool* flag) noexcept : flag(flag) {
+  explicit StepGate(const void* owner, bool* flag) noexcept : pin(owner), flag(flag) {
     if (flag != nullptr) *flag = true;
   }
   ~StepGate() {
-    if (flag != nullptr) *flag = false;
+    if (pin.alive && flag != nullptr) *flag = false;
   }
   StepGate(const StepGate&) = delete ("step gate is a scope flag");
   StepGate& operator=(const StepGate&) = delete ("step gate is a scope flag");

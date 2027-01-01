@@ -12,11 +12,18 @@ consteval int PollAndCache() {
   static_assert(uarch::NoPadding<cares::PollSlotWord> && uarch::RegisterPassable<cares::PollSlotWord>);
 
   cares::PollSlotWord word{};
-  word = word.with<^^cares::PollSlotSpec::fd_bits>(static_cast<std::uint16_t>(3));
+  word = word.with<^^cares::PollSlotSpec::desired>(cares::SocketInterest::Read);
   word = word.with<^^cares::PollSlotSpec::in_use>(true);
   word = word.wrapping_add_top_field<^^cares::PollSlotSpec::generation>(1);
-  if (word.get<^^cares::PollSlotSpec::fd_bits>() != 3 || !word.test<^^cares::PollSlotSpec::in_use>()) return 1;
+  if (word.get<^^cares::PollSlotSpec::desired>() != cares::SocketInterest::Read ||
+      !word.test<^^cares::PollSlotSpec::in_use>()) {
+    return 1;
+  }
   if (word.get<^^cares::PollSlotSpec::generation>() == 0) return 2;
+
+  cares::PollTable<4> table;
+  const auto high = table.OnSocketState(70000, cares::SocketInterest::Read);
+  if (!high.has_value() || table.FdAt(*high) != 70000) return 3;
 
   const auto folded = cares::NormalizeHost("A.Example.");
   if (!folded.has_value() || folded->View() != "a.example") return 5;
