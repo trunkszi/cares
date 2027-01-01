@@ -1,6 +1,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <ctime>
 #include <optional>
 #include <span>
 #include <uring/uring.hpp>
@@ -291,6 +292,242 @@ int DestroyDuringReentrantDrive() {
   return 0;
 }
 
+// Regression: repeated StepDriver calls against a pending query must preserve one live timer without dual-slot self-cancel.
+int RepeatedStepDriverKeepsTimerLive() {
+  cares::test::LocalDns dns(cares::test::DnsMode::Drop);
+  if (dns.Port() == 0) return Fail("bind timer_live");
+  auto ring = uring::Proactor::Create(64, uring::RingMode::kStandard64_16, cares::Resolver<>::RequiredCaps());
+  if (!ring) return Fail("ring timer_live");
+  auto made = cares::Resolver<>::Create(*ring, cares::test::MockOptions(dns.Port(), 180, 1), cares::test::Ipv4Config());
+  if (!made) return Fail("resolver timer_live");
+  struct Capture {
+    int hits{0};
+    cares::Error err{};
+    void On(cares::Result<cares::EndpointList> res) noexcept {
+      ++hits;
+      if (!res) err = res.error();
+    }
+  } capture;
+  auto handle = made->SubmitEndpoints("keep-timer.example", 53, uarch::bind<&Capture::On>(capture));
+  if (!handle) return Fail("submit timer_live");
+  made->StepDriver();
+  const auto initial_inflight = ring->InFlight();
+  if (initial_inflight < 2u || initial_inflight > 2u) return Fail("initial timer+poll inflight");
+
+  // Step repeatedly while remaining timeout shrinks; absolute deadline must prevent TIMEOUT_REMOVE thrashing.
+  for (int i = 0; i < 15; ++i) {
+    const timespec pause{.tv_sec = 0, .tv_nsec = 2'000'000};
+    nanosleep(&pause, nullptr);
+    made->StepDriver();
+    if (made->Phase() != cares::DriverPhase::Idle) return Fail("phase not idle during repeat step");
+    if (ring->InFlight() != initial_inflight) return Fail("timer thrashed or self-cancelled on repeat step");
+  }
+
+  // Now wait solely for the already-armed timer CQE without calling StepDriver first.
+  uring::SingleDispatcher<cares::Resolver<>> dispatcher{*made};
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{600};
+  while (capture.hits == 0 && std::chrono::steady_clock::now() < deadline) {
+    static_cast<void>(ring->WaitCompletions(1, std::chrono::milliseconds{50}, dispatcher));
+    made->StepDriver();
+  }
+  if (capture.hits != 1 || capture.err != cares::Error::Timeout()) return Fail("preserved timer never fired timeout");
+  return 0;
+}
+
+// Regression: FlushSockets backpressure (kSqRingFull) keeps pending work armed and retries once SQ drains.
+int FlushSocketsBackpressureRetry() {
+  cares::test::LocalDns dns(cares::test::DnsMode::Answer);
+  if (dns.Port() == 0) return Fail("bind bp");
+  auto ring = uring::Proactor::Create(8, uring::RingMode::kStandard64_16, cares::Resolver<>::RequiredCaps());
+  if (!ring) return Fail("ring bp");
+  ForeignCollector collector;
+  auto cfg = cares::test::Ipv4Config();
+  cfg.foreign_observer = uarch::bind<&ForeignCollector::OnForeignDeliveries>(collector);
+  auto made = cares::Resolver<>::Create(*ring, cares::test::MockOptions(dns.Port(), 500, 2), cfg);
+  if (!made) return Fail("resolver bp");
+
+  Counter counter;
+  auto handle = made->SubmitEndpoints("bp.example", 80, uarch::bind<&Counter::On>(counter));
+  if (!handle) return Fail("submit bp");
+
+  // Saturate SQ + deferred pool with foreign NOP ops so FlushSockets hits kSqRingFull.
+  std::size_t foreign_armed = 0;
+  for (std::size_t i = 0; i < 512; ++i) {
+    auto tok = ring->ArmOneShot(static_cast<std::uint8_t>(3), uring::ops::PrepareNop());
+    if (!tok) break;
+    ++foreign_armed;
+  }
+  if (foreign_armed == 0) return Fail("no foreign ops armed");
+
+  made->StepDriver();
+  if (made->Phase() != cares::DriverPhase::FlushSocketSubmissions) return Fail("bp did not keep FlushSocketSubmissions phase");
+
+  // Drain foreign NOP completions via dispatcher that routes subsystem 3 to collector and subsystem 2 to resolver.
+  struct DualDispatch {
+    cares::Resolver<>* resolver{nullptr};
+    ForeignCollector* foreign{nullptr};
+    [[nodiscard]] uring::Result<void> DispatchBatch(std::span<const uring::Delivery> ds) const noexcept {
+      for (const auto& d : ds) {
+        const auto id = uring::Subsystem(d.completion.token);
+        const std::span<const uring::Delivery> one{&d, 1};
+        if (resolver->CanRoute(id))
+          resolver->OnCompletions(one);
+        else
+          foreign->OnForeignDeliveries(one);
+      }
+      return {};
+    }
+  } dispatcher{&*made, &collector};
+
+  const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{1000};
+  while ((counter.hits == 0 || made->Phase() != cares::DriverPhase::Idle) && std::chrono::steady_clock::now() < deadline) {
+    static_cast<void>(ring->WaitCompletions(1, std::chrono::milliseconds{25}, dispatcher));
+    made->StepDriver();
+  }
+  if (collector.hits != static_cast<int>(foreign_armed)) return Fail("bp foreign ops lost");
+  if (counter.hits != 1 || !counter.ok) return Fail("bp query failed after SQ drained");
+  if (made->Phase() != cares::DriverPhase::Idle) return Fail("bp phase not idle after retry");
+  return 0;
+}
+
+// Regression: ArmOneShot failure faults the driver, Pump() reports error instead of Ok, and Steal() never leaves pool_==null.
+int FaultPropagationAndPumpError() {
+  cares::test::LocalDns dns(cares::test::DnsMode::Drop);
+  if (dns.Port() == 0) return Fail("bind fault");
+  auto ring = uring::Proactor::Create(32, uring::RingMode::kStandard64_16, cares::Resolver<>::RequiredCaps());
+  if (!ring) return Fail("ring fault");
+  auto made = cares::Resolver<>::Create(*ring, cares::test::MockOptions(dns.Port(), 500, 1), cares::test::Ipv4Config());
+  if (!made) return Fail("resolver fault");
+
+  Counter counter;
+  auto handle = made->SubmitEndpoints("fault.example", 80, uarch::bind<&Counter::On>(counter));
+  if (!handle) return Fail("submit fault");
+  if (!ring->BeginDrain()) return Fail("begin drain");
+  made->StepDriver();
+  if (made->Phase() != cares::DriverPhase::Faulted) return Fail("StepDriver did not fault on BeginDrain");
+
+  auto pumped = made->ResolveEndpoints("after-fault.example", 80, 500);
+  if (pumped.has_value() || pumped.error() == cares::Error::Timeout()) return Fail("Pump did not report fault error");
+
+  // Moving a faulted resolver must not produce a live proactor_ with pool_ == nullptr.
+  cares::Resolver<> moved{std::move(*made)};
+  if (moved.Phase() != cares::DriverPhase::Faulted) return Fail("moved faulted phase lost");
+  auto rejected = moved.SubmitEndpoints("post-move.example", 80, uarch::bind<&Counter::On>(counter));
+  if (rejected.has_value() || rejected.error() != cares::Error::InvalidArgument()) return Fail("moved faulted accepted submit");
+  return 0;
+}
+
+// Regression: ResolveEndpoints(..., timeout_ms=0) drains already-queued synchronous completions before reporting timeout.
+int ZeroTimeoutDrainsSyncCompletion() {
+  cares::test::LocalDns dns(cares::test::DnsMode::Drop);
+  if (dns.Port() == 0) return Fail("bind zero_to");
+  auto ring = uring::Proactor::Create(32, uring::RingMode::kStandard64_16, cares::Resolver<>::RequiredCaps());
+  if (!ring) return Fail("ring zero_to");
+  {
+    auto v4 = cares::Resolver<>::Create(*ring, cares::test::MockOptions(dns.Port(), 500, 1), cares::test::Ipv4Config());
+    if (!v4) return Fail("resolver zero_to");
+
+    auto res4 = v4->ResolveEndpoints("sync-drain.onion", 80, 0);
+    if (res4.has_value() || !res4.error().IsNotFound()) return Fail("zero timeout v4 masked sync NotFound");
+    if (v4->ActiveQueryCount() != 0) return Fail("zero timeout v4 leaked active query");
+  }
+  auto dual = cares::Resolver<>::Create(*ring, cares::test::MockOptions(dns.Port(), 500, 1), cares::test::DualConfig());
+  if (!dual) return Fail("resolver dual zero_to");
+  auto res_dual = dual->ResolveEndpoints("dual-sync.onion", 80, 0);
+  if (res_dual.has_value() || !res_dual.error().IsNotFound()) return Fail("zero timeout dual masked sync NotFound");
+  if (dual->ActiveQueryCount() != 0) return Fail("zero timeout dual leaked active query");
+  return 0;
+}
+
+// Regression: TrySet/TryBind reject clearing while siblings share the ring; Set/Bind always unbind safely and fault if shared.
+int ObserverClearGuardWithSibling() {
+  cares::test::LocalDns dns(cares::test::DnsMode::Drop);
+  if (dns.Port() == 0) return Fail("bind obs_guard");
+  auto ring = uring::Proactor::Create(32, uring::RingMode::kStandard64_16, cares::Resolver<>::RequiredCaps());
+  if (!ring) return Fail("ring obs_guard");
+  ForeignCollector c1;
+  ForeignCollector c2;
+  auto cfg1 = cares::test::Ipv4Config();
+  cfg1.subsystem_id = 2;
+  cfg1.foreign_observer = uarch::bind<&ForeignCollector::OnForeignDeliveries>(c1);
+  auto cfg2 = cares::test::Ipv4Config();
+  cfg2.subsystem_id = 3;
+  cfg2.foreign_observer = uarch::bind<&ForeignCollector::OnForeignDeliveries>(c2);
+
+  auto r1 = cares::Resolver<>::Create(*ring, cares::test::MockOptions(dns.Port(), 500, 1), cfg1);
+  if (!r1) return Fail("r1 obs_guard");
+  {
+    auto r2 = cares::Resolver<>::Create(*ring, cares::test::MockOptions(dns.Port(), 500, 1), cfg2);
+    if (!r2) return Fail("r2 obs_guard");
+    if (r1->TrySetForeignBatchObserver({}).has_value() || !r1->ForeignObserver()) {
+      return Fail("TrySet cleared observer with sibling");
+    }
+    if (r1->TryBindForeignRouter<ForeignCollector>(nullptr).has_value() || !r1->ForeignObserver()) {
+      return Fail("TryBind unbound router with sibling");
+    }
+    if (r1->Phase() != cares::DriverPhase::Idle) return Fail("Try clear faulted unexpectedly");
+    // Replacing with another non-null observer while sharing is still allowed.
+    if (!r1->TryBindForeignRouter(&c2) || !r1->ForeignObserver()) return Fail("rebind observer with sibling failed");
+
+    // Unchecked SetForeignBatchObserver({}) / BindForeignRouter(nullptr) must ALWAYS unbind to avoid dangling pointers
+    // and transition that resolver to Faulted while a sibling still shares the ring.
+    r2->BindForeignRouter<ForeignCollector>(nullptr);
+    if (r2->ForeignObserver()) return Fail("unchecked unbind left dangling observer");
+    if (r2->Phase() != cares::DriverPhase::Faulted) return Fail("unchecked unbind with sibling did not fault");
+  }
+  // Once sibling r2 is destroyed, clearing the observer succeeds without faulting.
+  if (!r1->TryBindForeignRouter<ForeignCollector>(nullptr) || r1->ForeignObserver()) {
+    return Fail("clear observer after sibling exit failed");
+  }
+  if (r1->Phase() != cares::DriverPhase::Idle) return Fail("clear observer after sibling exit faulted");
+  return 0;
+}
+
+// Regression: reentrant StepDriver/CancelAll inside a raw SubmitQuery callback must remain safe.
+int ReentrantRawSubmitCallbackSafe() {
+  cares::test::LocalDns dns(cares::test::DnsMode::Drop);
+  if (dns.Port() == 0) return Fail("bind reenter_raw");
+  auto ring = uring::Proactor::Create(32, uring::RingMode::kStandard64_16, cares::Resolver<>::RequiredCaps());
+  if (!ring) return Fail("ring reenter_raw");
+  auto made = cares::Resolver<>::Create(*ring, cares::test::MockOptions(dns.Port(), 500, 1), cares::test::Ipv4Config());
+  if (!made) return Fail("resolver reenter_raw");
+  Counter pending;
+  auto live = made->SubmitEndpoints("pending-reenter.example", 80, uarch::bind<&Counter::On>(pending));
+  if (!live) return Fail("submit pending");
+
+  struct ReenterCb {
+    cares::Resolver<>* resolver{nullptr};
+    int hits{0};
+    void On(cares::Result<cares::DnsRecordRef>) noexcept {
+      ++hits;
+      resolver->StepDriver();
+      resolver->CancelAll();
+    }
+  } cb{&*made};
+  static_cast<void>(
+      made->SubmitQuery("reenter-raw.onion", cares::DnsClass::IN, cares::DnsType::A, uarch::bind<&ReenterCb::On>(cb)));
+  if (cb.hits != 1) return Fail("raw sync callback did not run");
+  if (made->ActiveQueryCount() != 0) return Fail("deferred CancelAll did not clear pending query");
+  if (made->Phase() != cares::DriverPhase::Idle) return Fail("phase corrupted after reentrant callback");
+  return 0;
+}
+
+// Regression: PollTable::OnSocketState capacity exhaustion faults the driver instead of silently hanging.
+int OnSocketStateOverflowFaults() {
+  cares::test::LocalDns dns(cares::test::DnsMode::Truncate);
+  if (dns.Port() == 0) return Fail("bind overflow");
+  auto ring = uring::Proactor::Create(32, uring::RingMode::kStandard64_16, cares::Resolver<64, 1>::RequiredCaps());
+  if (!ring) return Fail("ring overflow");
+  // MaxSockets = 1 with STAYOPEN + Truncate forces c-ares to open a TCP socket while the UDP socket stays open.
+  auto made = cares::Resolver<64, 1>::Create(*ring, cares::test::MockOptions(dns.Port(), 1000, 1), cares::test::Ipv4Config());
+  if (!made) return Fail("resolver overflow");
+  auto res = made->ResolveEndpoints("overflow.example", 80, 1000);
+  if (res.has_value() || res.error() != cares::Error::CapacityExhausted())
+    return Fail("overflow did not report capacity error");
+  if (made->Phase() != cares::DriverPhase::Faulted) return Fail("overflow did not fault resolver");
+  return 0;
+}
+
 }  // namespace
 
 int main() {
@@ -299,5 +536,12 @@ int main() {
   if (const int failed = DestroyWhileInFlight(); failed != 0) return failed;
   if (const int failed = CancelOnEarlyExitPaths(); failed != 0) return failed;
   if (const int failed = SharedProactorForeignCqeSurvivesResolverQuiesce(); failed != 0) return failed;
-  return BlockingTimeoutDoesNotCancelConcurrentAsyncQuery();
+  if (const int failed = BlockingTimeoutDoesNotCancelConcurrentAsyncQuery(); failed != 0) return failed;
+  if (const int failed = RepeatedStepDriverKeepsTimerLive(); failed != 0) return failed;
+  if (const int failed = FlushSocketsBackpressureRetry(); failed != 0) return failed;
+  if (const int failed = FaultPropagationAndPumpError(); failed != 0) return failed;
+  if (const int failed = ZeroTimeoutDrainsSyncCompletion(); failed != 0) return failed;
+  if (const int failed = ObserverClearGuardWithSibling(); failed != 0) return failed;
+  if (const int failed = ReentrantRawSubmitCallbackSafe(); failed != 0) return failed;
+  return OnSocketStateOverflowFaults();
 }

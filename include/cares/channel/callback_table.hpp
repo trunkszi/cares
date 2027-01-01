@@ -119,6 +119,13 @@ class CallbackTable {
     StoreState(*slot);
     return true;
   }
+  /** @brief Immediately recycle a slot when c-ares rejects submit synchronously without invoking the callback. */
+  [[nodiscard]] bool ReleaseSlot(QueryHandle handle) noexcept {
+    Slot* slot = Match(handle);
+    if (slot == nullptr || slot->phase != QueryPhase::Submitted) return false;
+    Release(*slot);
+    return true;
+  }
   [[nodiscard]] bool IsValid(QueryHandle handle) const noexcept { return Match(handle) != nullptr; }
   [[nodiscard]] constexpr std::size_t ActiveCount() const noexcept { return active_bitmap_.count(); }
 

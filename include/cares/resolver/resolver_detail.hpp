@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -255,48 +256,63 @@ struct WireWait {
   }
 };
 
-[[nodiscard]] inline bool RequestCancelPollArm(uring::Proactor* proactor, std::uint8_t sub_id, PollArm* arm) noexcept {
+[[nodiscard]] inline constexpr std::uint64_t SaturatingAddNs(std::uint64_t base, std::uint64_t delta) noexcept {
+  if (delta > std::numeric_limits<std::uint64_t>::max() - base) return std::numeric_limits<std::uint64_t>::max();
+  return base + delta;
+}
+
+[[nodiscard]] inline constexpr bool IsTransientError(Error err) noexcept {
+  if (err.source == ErrorSource::Uring) {
+    const auto code = static_cast<uring::UringErrorCode>(err.raw_code);
+    return code == uring::UringErrorCode::kSqRingFull || code == uring::UringErrorCode::kSlabExhausted ||
+           code == uring::UringErrorCode::kAgain || code == uring::UringErrorCode::kBusy;
+  }
+  return err.IsRetryable();
+}
+
+[[nodiscard]] inline Result<void> RequestCancelPollArm(uring::Proactor* proactor, std::uint8_t sub_id, PollArm* arm) noexcept {
   if (arm == nullptr || !arm->poll_live) {
     if (arm != nullptr) arm->cancel_requested = arm->cancel_retry = false;
-    return true;
+    return {};
   }
   arm->cancel_requested = true;
-  if (arm->remove_live) return true;
+  if (arm->remove_live) return {};
   if (proactor == nullptr) {
     arm->cancel_retry = true;
-    return false;
+    return std::unexpected(Error::InvalidArgument());
   }
   auto token = proactor->ArmOneShot(sub_id, uring::ops::PreparePollRemove(arm->poll));
   if (token) {
     arm->remove = *token;
     arm->remove_live = true;
     arm->cancel_retry = false;
-    return true;
+    return {};
   }
   arm->cancel_retry = true;
-  return false;
+  return std::unexpected(Error::FromUring(token.error()));
 }
 
-[[nodiscard]] inline bool RequestCancelTimerArm(uring::Proactor* proactor, std::uint8_t sub_id, TimerArm* timer) noexcept {
+[[nodiscard]] inline Result<void> RequestCancelTimerArm(uring::Proactor* proactor, std::uint8_t sub_id,
+                                                        TimerArm* timer) noexcept {
   if (timer == nullptr || !timer->timeout_live) {
     if (timer != nullptr) timer->cancel_requested = timer->cancel_retry = false;
-    return true;
+    return {};
   }
   timer->cancel_requested = true;
-  if (timer->remove_live) return true;
+  if (timer->remove_live) return {};
   if (proactor == nullptr) {
     timer->cancel_retry = true;
-    return false;
+    return std::unexpected(Error::InvalidArgument());
   }
   auto token = proactor->ArmOneShot(sub_id, uring::ops::PrepareTimeoutRemove(timer->timeout_token));
   if (token) {
     timer->remove_token = *token;
     timer->remove_live = true;
     timer->cancel_retry = false;
-    return true;
+    return {};
   }
   timer->cancel_retry = true;
-  return false;
+  return std::unexpected(Error::FromUring(token.error()));
 }
 
 struct TimerCqeOutcome {
@@ -312,6 +328,7 @@ struct TimerCqeOutcome {
       timer.timeout_live = false;
       timer.cancel_requested = false;
       timer.cancel_retry = false;
+      timer.armed_ns = 0;
       return {.matched = true, .fired = fired};
     }
     if (timer.remove_live && timer.remove_token.raw() != 0 && SameToken(token, timer.remove_token)) {
@@ -322,53 +339,82 @@ struct TimerCqeOutcome {
   return {};
 }
 
-[[nodiscard]] inline bool ReconcileTimers(uring::Proactor* proactor, std::uint8_t sub_id, std::span<TimerArm, 2> timers,
-                                          TimerDeadline next, bool active_queries) noexcept {
+[[nodiscard]] inline Result<void> ReconcileTimers(uring::Proactor* proactor, std::uint8_t sub_id, std::span<TimerArm, 2> timers,
+                                                  TimerDeadline next, bool active_queries, std::uint64_t now_ns) noexcept {
   if (!next.armed || !active_queries) {
-    bool ok = true;
+    Result<void> status{};
     for (auto& timer : timers) {
-      if (timer.timeout_live && !RequestCancelTimerArm(proactor, sub_id, &timer)) ok = false;
+      if (timer.timeout_live) {
+        if (auto res = RequestCancelTimerArm(proactor, sub_id, &timer); !res) {
+          if (status.has_value() || !IsTransientError(res.error())) status = res;
+        }
+      }
     }
-    return ok;
+    return status;
   }
-  const auto want = next.relative_ns == 0 ? std::uint64_t{1} : next.relative_ns;
+  const std::uint64_t rel_ns = next.relative_ns == 0 ? std::uint64_t{1} : next.relative_ns;
+  const std::uint64_t want_abs = SaturatingAddNs(now_ns, rel_ns);
+  const std::uint64_t slack_ns = next.relative_ns == 0 ? std::uint64_t{0} : std::min<std::uint64_t>(rel_ns / 16u, 50'000ULL);
+  const std::uint64_t cover_abs = SaturatingAddNs(want_abs, slack_ns);
+
   for (const auto& timer : timers) {
-    if (timer.timeout_live && !timer.cancel_requested && timer.armed_ns != 0 && timer.armed_ns <= want) return true;
-  }
-  for (auto& timer : timers) {
-    if (timer.timeout_live && !timer.cancel_requested && timer.armed_ns > want) {
-      if (!RequestCancelTimerArm(proactor, sub_id, &timer)) return false;
+    if (timer.timeout_live && !timer.cancel_requested && timer.armed_ns != 0 && timer.armed_ns <= cover_abs) {
+      return {};
     }
   }
+
+  // Reserve a free slot and arm the replacement timer before cancelling any later live timer,
+  // preventing dual-slot self-cancellation or leaving 0 live timers if ArmOneShot fails.
+  TimerArm* free_slot = nullptr;
   for (auto& timer : timers) {
-    if (timer.timeout_live || timer.remove_live || timer.cancel_retry) continue;
-    timer.spec = FillTimespec(next.relative_ns);
-    auto token = proactor->ArmOneShot(sub_id, uring::ops::PrepareTimeout(&timer.spec, 0));
-    if (!token) return false;
-    timer.timeout_token = *token;
-    timer.timeout_live = true;
-    timer.cancel_requested = false;
-    timer.cancel_retry = false;
-    timer.armed_ns = want;
-    return true;
+    if (!timer.timeout_live && !timer.remove_live && !timer.cancel_retry) {
+      free_slot = &timer;
+      break;
+    }
   }
-  return true;
+  if (free_slot == nullptr) {
+    return std::unexpected(Error::FromUring(uring::UringErrorCode::kAgain));
+  }
+  if (proactor == nullptr) return std::unexpected(Error::InvalidArgument());
+
+  free_slot->spec = FillTimespec(next.relative_ns);
+  auto token = proactor->ArmOneShot(sub_id, uring::ops::PrepareTimeout(&free_slot->spec, 0));
+  if (!token) return std::unexpected(Error::FromUring(token.error()));
+  free_slot->timeout_token = *token;
+  free_slot->timeout_live = true;
+  free_slot->cancel_requested = false;
+  free_slot->cancel_retry = false;
+  free_slot->armed_ns = want_abs == 0 ? std::uint64_t{1} : want_abs;
+
+  Result<void> cancel_status{};
+  for (auto& timer : timers) {
+    if (&timer == free_slot) continue;
+    if (timer.timeout_live && !timer.cancel_requested && timer.armed_ns > cover_abs) {
+      if (auto res = RequestCancelTimerArm(proactor, sub_id, &timer); !res) {
+        if (cancel_status.has_value() || !IsTransientError(res.error())) cancel_status = res;
+      }
+    }
+  }
+  return cancel_status;
 }
 
-[[nodiscard]] inline bool RetryCancels(uring::Proactor* proactor, std::uint8_t sub_id, std::span<PollArm> arms,
-                                       std::span<TimerArm, 2> timers) noexcept {
-  bool ok = true;
+[[nodiscard]] inline Result<void> RetryCancels(uring::Proactor* proactor, std::uint8_t sub_id, std::span<PollArm> arms,
+                                               std::span<TimerArm, 2> timers) noexcept {
+  Result<void> status{};
+  const auto record_err = [&](Error err) noexcept {
+    if (status.has_value() || !IsTransientError(err)) status = std::unexpected(err);
+  };
   for (auto& arm : arms) {
     if (arm.poll_live && arm.cancel_retry && !arm.remove_live) {
-      if (!RequestCancelPollArm(proactor, sub_id, &arm)) ok = false;
+      if (auto res = RequestCancelPollArm(proactor, sub_id, &arm); !res) record_err(res.error());
     }
   }
   for (auto& timer : timers) {
     if (timer.timeout_live && timer.cancel_retry && !timer.remove_live) {
-      if (!RequestCancelTimerArm(proactor, sub_id, &timer)) ok = false;
+      if (auto res = RequestCancelTimerArm(proactor, sub_id, &timer); !res) record_err(res.error());
     }
   }
-  return ok;
+  return status;
 }
 
 [[nodiscard]] inline bool AnyArmBusy(std::span<const PollArm> arms, std::span<const TimerArm, 2> timers) noexcept {
@@ -380,16 +426,19 @@ struct TimerCqeOutcome {
 }
 
 template <std::size_t MaxSockets>
-[[nodiscard]] inline Result<bool> FlushPollSlots(uring::Proactor* proactor, std::uint8_t sub_id, PollTable<MaxSockets>* polls,
+[[nodiscard]] inline Result<void> FlushPollSlots(uring::Proactor* proactor, std::uint8_t sub_id, PollTable<MaxSockets>* polls,
                                                  std::span<PollArm, MaxSockets> arms, bool active_queries) noexcept {
-  bool cancel_ok = true;
+  Result<void> status{};
+  const auto record_err = [&](Error err) noexcept {
+    if (status.has_value() || !IsTransientError(err)) status = std::unexpected(err);
+  };
   if (!active_queries) {
     for (auto& arm : arms) {
       if (arm.poll_live && !arm.cancel_requested) {
-        if (!RequestCancelPollArm(proactor, sub_id, &arm)) cancel_ok = false;
+        if (auto res = RequestCancelPollArm(proactor, sub_id, &arm); !res) record_err(res.error());
       }
     }
-    return cancel_ok;
+    return status;
   }
   auto mask = polls->ActiveMask() | polls->DirtyMask();
   while (const auto bit = mask.lowest_one()) {
@@ -403,32 +452,45 @@ template <std::size_t MaxSockets>
     const auto gen = Generation(word);
     if (!in_use || desired == SocketInterest::None) {
       if (arm.poll_live && !arm.cancel_requested) {
-        if (!RequestCancelPollArm(proactor, sub_id, &arm)) cancel_ok = false;
+        if (auto res = RequestCancelPollArm(proactor, sub_id, &arm); !res) record_err(res.error());
       }
       continue;
     }
     if (arm.poll_live) {
       if (!arm.cancel_requested && (arm.generation != gen || arm.armed_interest != desired)) {
-        if (!RequestCancelPollArm(proactor, sub_id, &arm)) cancel_ok = false;
+        if (auto res = RequestCancelPollArm(proactor, sub_id, &arm); !res) record_err(res.error());
       }
       continue;
     }
     if (arm.remove_live) continue;
     const std::uint32_t events = PollEventsFor(desired);
     if (events == 0) continue;
-    const auto fd = static_cast<std::int32_t>(FdBits(word));
+    const int fd = polls->FdAt(slot);
+    if (fd < 0) {
+      record_err(Error::InvalidArgument());
+      continue;
+    }
+    if (proactor == nullptr) {
+      record_err(Error::InvalidArgument());
+      return status;
+    }
     auto token = proactor->ArmOneShot(sub_id, uring::ops::PreparePollAdd(fd, events));
-    if (!token) return std::unexpected(Error::FromUring(token.error()));
+    if (!token) {
+      const auto err = Error::FromUring(token.error());
+      record_err(err);
+      if (!IsTransientError(err)) return status;
+      continue;
+    }
     arm.poll = *token;
     arm.poll_live = true;
     arm.cancel_requested = false;
     arm.cancel_retry = false;
-    arm.fd = static_cast<int>(fd);
+    arm.fd = fd;
     arm.armed_interest = desired;
     arm.generation = gen;
     polls->MarkArmed(slot, desired);
   }
-  return cancel_ok;
+  return status;
 }
 
 template <std::size_t MaxInflight>
@@ -447,17 +509,21 @@ template <typename DispatcherT>
 [[nodiscard]] inline bool DrainOwnIdle(uring::Proactor* proactor, std::uint8_t sub_id, std::span<PollArm> arms,
                                        std::span<TimerArm, 2> timers, DispatcherT dispatcher) noexcept {
   if (proactor == nullptr) return true;
-  bool ok = true;
+  bool fatal = false;
   for (auto& arm : arms) {
-    if (arm.poll_live && !arm.cancel_requested && !RequestCancelPollArm(proactor, sub_id, &arm)) ok = false;
+    if (arm.poll_live && !arm.cancel_requested) {
+      if (auto res = RequestCancelPollArm(proactor, sub_id, &arm); !res && !IsTransientError(res.error())) fatal = true;
+    }
   }
   for (auto& timer : timers) {
-    if (timer.timeout_live && !RequestCancelTimerArm(proactor, sub_id, &timer)) ok = false;
+    if (timer.timeout_live) {
+      if (auto res = RequestCancelTimerArm(proactor, sub_id, &timer); !res && !IsTransientError(res.error())) fatal = true;
+    }
   }
-  if (!AnyArmBusy(arms, timers)) return ok;
+  if (!AnyArmBusy(arms, timers)) return !fatal;
   const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds{250};
   while (AnyArmBusy(arms, timers)) {
-    if (!RetryCancels(proactor, sub_id, arms, timers)) ok = false;
+    if (auto res = RetryCancels(proactor, sub_id, arms, timers); !res && !IsTransientError(res.error())) fatal = true;
     const auto now = std::chrono::steady_clock::now();
     if (now >= deadline) return false;
     auto wait_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - now);
@@ -468,7 +534,7 @@ template <typename DispatcherT>
       return false;
     }
   }
-  return ok;
+  return !fatal;
 }
 
 template <std::size_t MaxInflight>

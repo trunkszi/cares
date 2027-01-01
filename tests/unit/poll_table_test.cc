@@ -2,7 +2,10 @@
 
 #include <array>
 #include <cares/resolver/poll_table.hpp>
+#include <cares/resolver/resolver_detail.hpp>
 #include <cstdio>
+#include <limits>
+#include <span>
 
 namespace {
 
@@ -13,7 +16,7 @@ int AcquireFirstZeroSlot() {
   if (!first.has_value() || *first != 0) return __LINE__;
   if (!second.has_value() || *second != 1) return __LINE__;
   const auto word = table.SlotAt(0);
-  if (word.get<^^cares::PollSlotSpec::fd_bits>() != 11) return __LINE__;
+  if (table.FdAt(0) != 11 || table.FdAt(1) != 12) return __LINE__;
   if (word.get<^^cares::PollSlotSpec::phase>() != cares::PollPhase::Idle) return __LINE__;
   if (table.ActiveMask().count() != 2 || table.DirtyMask().count() != 2) return __LINE__;
   return 0;
@@ -87,18 +90,103 @@ int RearmSetsPhase() {
   return 0;
 }
 
-int FdLimitAndCustomSubsystem() {
+int HighFdAndCustomSubsystem() {
   cares::PollTable<4> table;
-  const auto high = table.OnSocketState(0xFFFF, cares::SocketInterest::Read);
-  if (!high.has_value()) return __LINE__;
-  const auto too_wide = table.OnSocketState(0x10000, cares::SocketInterest::Read);
-  if (too_wide.has_value() || too_wide.error() != cares::Error::InvalidArgument()) return __LINE__;
+  const auto border = table.OnSocketState(0xFFFF, cares::SocketInterest::Read);
+  const auto wide = table.OnSocketState(0x10000, cares::SocketInterest::Read);
+  const auto high = table.OnSocketState(1'000'000, cares::SocketInterest::Write);
+  const auto max_fd = table.OnSocketState(std::numeric_limits<int>::max(), cares::SocketInterest::ReadWrite);
+  if (!border || !wide || !high || !max_fd) return __LINE__;
+  if (table.FdAt(*border) != 0xFFFF || table.FdAt(*wide) != 0x10000 || table.FdAt(*high) != 1'000'000 ||
+      table.FdAt(*max_fd) != std::numeric_limits<int>::max()) {
+    return __LINE__;
+  }
+  const auto gen_wide = table.SlotAt(*wide).get<^^cares::PollSlotSpec::generation>();
+  const auto ev_wide = table.OnPollCqe(*wide, gen_wide, 0x1);
+  if (!ev_wide || ev_wide->fd != 0x10000 || (ev_wide->events & ARES_FD_EVENT_READ) == 0) return __LINE__;
+  const auto gen_max = table.SlotAt(*max_fd).get<^^cares::PollSlotSpec::generation>();
+  const auto ev_max = table.OnPollCqe(*max_fd, gen_max, 0x4);
+  if (!ev_max || ev_max->fd != std::numeric_limits<int>::max() || (ev_max->events & ARES_FD_EVENT_WRITE) == 0) return __LINE__;
+  const auto neg = table.OnSocketState(-1, cares::SocketInterest::Read);
+  if (neg.has_value() || neg.error() != cares::Error::InvalidArgument()) return __LINE__;
   table.SetSubsystemId(7);
   if (table.SubsystemId() != 7) return __LINE__;
   const auto token = table.TokenFor(*high);
   if (uring::Subsystem(token) != 7 || uring::Member(token) != 0) return __LINE__;
   const auto tagged = table.TokenFor(*high, 3, 9);
   if (uring::Subsystem(tagged) != 9 || uring::Member(tagged) != 3) return __LINE__;
+  return 0;
+}
+
+// Regression: closing an armed slot must quarantine it until kernel CQEs settle so rapid reopen cannot overwrite PollArm.
+int QuarantineBlocksReuseUntilIdle() {
+  cares::PollTable<2> table;
+  const auto first = table.OnSocketState(70001, cares::SocketInterest::Read);
+  if (!first || *first != 0) return __LINE__;
+  table.MarkArmed(*first, cares::SocketInterest::Read);
+  if (!table.QuarantinedMask().test(0)) return __LINE__;
+  table.MarkClosed(*first);
+  if (table.ActiveMask().test(0) || !table.QuarantinedMask().test(0)) return __LINE__;
+
+  // Rapid reopen must skip quarantined slot 0 and allocate slot 1.
+  const auto second = table.OnSocketState(70002, cares::SocketInterest::Read);
+  if (!second || *second != 1) return __LINE__;
+  // Both slots are unavailable (slot 0 quarantined, slot 1 active).
+  const auto full = table.OnSocketState(70003, cares::SocketInterest::Read);
+  if (full.has_value() || full.error() != cares::Error::CapacityExhausted()) return __LINE__;
+
+  // Once kernel CQE settles and MarkIdle clears quarantine, slot 0 becomes reusable.
+  table.MarkIdle(0);
+  if (table.QuarantinedMask().test(0)) return __LINE__;
+  const auto third = table.OnSocketState(70003, cares::SocketInterest::Read);
+  if (!third || *third != 0 || table.FdAt(0) != 70003) return __LINE__;
+  return 0;
+}
+
+// Regression: HandlePollCqe flushes the accumulated batch instead of dropping ready events at MaxSockets.
+int HandlePollCqeFlushesFullBatch() {
+  cares::PollTable<2> table;
+  const auto s0 = table.OnSocketState(80001, cares::SocketInterest::Read);
+  const auto s1 = table.OnSocketState(80002, cares::SocketInterest::Write);
+  if (!s0 || !s1) return __LINE__;
+  table.MarkArmed(*s0, cares::SocketInterest::Read);
+  table.MarkArmed(*s1, cares::SocketInterest::Write);
+
+  std::array<cares::detail::PollArm, 2> arms{};
+  arms[0] = {.fd = 80001,
+             .poll_live = true,
+             .armed_interest = cares::SocketInterest::Read,
+             .generation = cares::detail::Generation(table.SlotAt(0)),
+             .poll = uring::MakeToken(0, 0, 2, 1)};
+  arms[1] = {.fd = 80002,
+             .poll_live = true,
+             .armed_interest = cares::SocketInterest::Write,
+             .generation = cares::detail::Generation(table.SlotAt(1)),
+             .poll = uring::MakeToken(1, 0, 2, 1)};
+
+  std::array<ares_fd_events_t, 2> ready{};
+  std::uint16_t ready_count = 0;
+  std::size_t flush_calls = 0;
+  std::size_t flushed_total = 0;
+  auto flush = [&](std::span<const ares_fd_events_t> batch) noexcept {
+    ++flush_calls;
+    flushed_total += batch.size();
+  };
+
+  // Fill ready[0] and ready[1].
+  ready_count = cares::detail::HandlePollCqe(std::span{arms}, &table, std::span{ready}, ready_count, arms[0].poll, 0x1, flush);
+  ready_count = cares::detail::HandlePollCqe(std::span{arms}, &table, std::span{ready}, ready_count, arms[1].poll, 0x4, flush);
+  if (ready_count != 2 || flush_calls != 0) return __LINE__;
+  if (table.QuarantinedMask().count() != 0) return __LINE__;
+
+  // Re-arm slot 0 and deliver a 3rd event while ready_count == MaxSockets (2).
+  table.MarkArmed(0, cares::SocketInterest::Read);
+  arms[0].poll_live = true;
+  arms[0].fd = 80001;
+  arms[0].poll = uring::MakeToken(0, 0, 2, 2);
+  ready_count = cares::detail::HandlePollCqe(std::span{arms}, &table, std::span{ready}, ready_count, arms[0].poll, 0x1, flush);
+  if (flush_calls != 1 || flushed_total != 2) return __LINE__;
+  if (ready_count != 1 || ready[0].fd != 80001 || (ready[0].events & ARES_FD_EVENT_READ) == 0) return __LINE__;
   return 0;
 }
 
@@ -122,9 +210,9 @@ int CqeMapsWriteAndError() {
 }  // namespace
 
 int main() {
-  const std::array<int, 8> tests{{AcquireFirstZeroSlot(), ReleaseReusesLowest(), TokenRoundTrip(), CqeRejectsStale(),
-                                  FullReturnsExhausted(), RearmSetsPhase(), CqeMapsWriteAndError(),
-                                  FdLimitAndCustomSubsystem()}};
+  const std::array<int, 10> tests{{AcquireFirstZeroSlot(), ReleaseReusesLowest(), TokenRoundTrip(), CqeRejectsStale(),
+                                   FullReturnsExhausted(), RearmSetsPhase(), CqeMapsWriteAndError(), HighFdAndCustomSubsystem(),
+                                   QuarantineBlocksReuseUntilIdle(), HandlePollCqeFlushesFullBatch()}};
   for (int line : tests) {
     if (line != 0) {
       std::fprintf(stderr, "poll_table_test failed at line %d\n", line);

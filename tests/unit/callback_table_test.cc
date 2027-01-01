@@ -409,6 +409,41 @@ void NameinfoStackStrings() {
   Check(long_name.calls == 1 && long_name.error == cares::Error::CapacityExhausted(), "long_node");
 }
 
+// Regression: ReleaseSlot recycles synchronous submit failures immediately without double-releasing completed slots.
+void ReleaseSlotRecyclesWithoutDoubleRelease() {
+  cares::CallbackTable<4> table;
+  NopHost nop;
+  cares::QueryHandle prev{};
+  for (int i = 0; i < 120; ++i) {
+    auto handle = table.AllocateHost(uarch::bind<&NopHost::OnHost>(nop));
+    Check(handle.has_value(), "alloc_cycle");
+    if (!handle) return;
+    if (prev.IsValid()) {
+      Check(handle->Slot() == prev.Slot() && handle->Generation() != prev.Generation(), "release_bumps_gen");
+      Check(!table.IsValid(prev), "stale_after_recycle");
+    }
+    Check(table.ReleaseSlot(*handle), "release_cycle");
+    Check(!table.ReleaseSlot(*handle), "no_double_release");
+    Check(table.ActiveCount() == 0, "empty_after_release");
+    prev = *handle;
+  }
+  // A synchronously completed slot must reject ReleaseSlot and not touch a new allocation at the same index.
+  HostProbe probe;
+  probe.table = &table;
+  auto first = table.AllocateHost(uarch::bind<&HostProbe::OnHost>(probe));
+  Check(first.has_value(), "first_sync");
+  if (!first) return;
+  probe.handle = *first;
+  cares::CallbackTable<4>::AresHostCallback(table.SlotContextPtr(*first), ARES_EFORMERR, 0, nullptr);
+  Check(probe.calls == 1 && table.ActiveCount() == 0, "sync_done");
+  auto second = table.AllocateHost(uarch::bind<&NopHost::OnHost>(nop));
+  Check(second.has_value() && second->Slot() == first->Slot(), "reused_index");
+  if (!second) return;
+  Check(!table.ReleaseSlot(*first), "stale_release_ignored");
+  Check(table.ActiveCount() == 1 && table.IsValid(*second), "new_slot_untouched");
+  Check(table.ReleaseSlot(*second), "cleanup_second");
+}
+
 }  // namespace
 
 int main() {
@@ -421,6 +456,7 @@ int main() {
   HostentStackDecoded();
   AddrinfoFreeHook();
   NameinfoStackStrings();
+  ReleaseSlotRecyclesWithoutDoubleRelease();
   if (g_failed != 0) {
     std::fprintf(stderr, "callback_table_test failed %d\n", g_failed);
     return 1;

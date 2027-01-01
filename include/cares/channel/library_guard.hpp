@@ -24,6 +24,9 @@ class LibraryGuard {
 
   [[nodiscard]] static Result<LibraryGuard> Acquire() noexcept {
     while (gate_.test_and_set(std::memory_order_acquire)) {
+      while (gate_.test(std::memory_order_relaxed)) {
+        CpuRelax();
+      }
     }
     const int status = ares_library_init(ARES_LIB_INIT_ALL);
     if (status != ARES_SUCCESS) {
@@ -65,12 +68,23 @@ class LibraryGuard {
   }
 
  private:
+  static void CpuRelax() noexcept {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+    asm volatile("yield" ::: "memory");
+#endif
+  }
+
   explicit constexpr LibraryGuard(bool owns) noexcept : owns_(owns) {}
 
   void Release() noexcept {
     if (!owns_) return;
     owns_ = false;
     while (gate_.test_and_set(std::memory_order_acquire)) {
+      while (gate_.test(std::memory_order_relaxed)) {
+        CpuRelax();
+      }
     }
     holders_.fetch_sub(1, std::memory_order_acq_rel);
     ares_library_cleanup();

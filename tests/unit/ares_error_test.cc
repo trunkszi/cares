@@ -55,5 +55,10 @@ int main() {
   if (Error::FromUring(uring::UringErrorCode::kInvalid).AsAresStatus().has_value()) return 24;
   const auto bad_string = Error::FromAres(ARES_EBADSTR);
   if (bad_string.category != ErrorCategory::InvalidInput || bad_string.AsAresStatus() != cares::AresStatus::BadStr) return 25;
+  const auto enoent_msg = Error::FromErrno(ENOENT).Message();
+  if (enoent_msg.empty() || enoent_msg == "unknown error") return 26;
+  const auto refused_msg = Error::FromErrno(ECONNREFUSED).Message();
+  if (refused_msg.empty() || refused_msg == "unknown error") return 27;
+  if (Error::FromErrno(99999).Message().empty()) return 28;
   return 0;
 }

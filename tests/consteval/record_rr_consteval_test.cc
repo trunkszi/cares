@@ -123,7 +123,13 @@ consteval bool VerifyRrKeyValidation() noexcept {
   if (IsValidRrKeyForType(DnsType::A, ARES_RR_AAAA_ADDR)) return false;
   if (IsValidRrKeyForType(DnsType::TXT, ARES_RR_MX_EXCHANGE)) return false;
   if (IsValidRrKeyForType(DnsType::ANY, ARES_RR_A_ADDR)) return false;
+  if (IsValidRrKeyForType(DnsType::SVCB, ARES_RR_SVCB_PARAMS)) return false;
+  if (IsValidRrKeyForType(DnsType::HTTPS, ARES_RR_HTTPS_PARAMS)) return false;
+  if (IsValidRrKeyForType(DnsType::OPT, ARES_RR_OPT_OPTIONS)) return false;
   if (!IsValidRrKey(ARES_RR_SRV_TARGET)) return false;
+  if (IsValidRrKey(ARES_RR_SVCB_PARAMS) || IsValidRrKey(ARES_RR_HTTPS_PARAMS) || IsValidRrKey(ARES_RR_OPT_OPTIONS)) {
+    return false;
+  }
   return true;
 }
 
