@@ -1,0 +1,144 @@
+{
+  "proactor_fd_timer_chaos": {
+    "requirements": {
+      "commands": {
+        "ip": "^ip utility"
+      },
+      "compiler_runtime": [],
+      "images": {},
+      "corpora": {}
+    },
+    "parameters": {
+      "high_fd_target": 70000,
+      "aba_cycles": {"quick": 64, "full": 256},
+      "blackhole_timeout_ms": 250,
+      "backpressure_ring_entries": 8,
+      "reentrancy_rounds": {"quick": 16, "full": 64}
+    },
+    "cases": {
+      "proactor_fd_timer_chaos.ring_modes_event_and_sqpoll": {
+        "event_driven_queries": {"quick": {"min": 16}, "full": {"min": 64}},
+        "sqpoll_queries": {"quick": {"min": 16}, "full": {"min": 64}},
+        "fd_delta": 0,
+        "failures": 0
+      },
+      "proactor_fd_timer_chaos.fd_high_aba_and_quarantine": {
+        "high_fd_verified": {"min": 1},
+        "aba_cycles": {"quick": {"min": 64}, "full": {"min": 256}},
+        "quarantine_holds": {"min": 1},
+        "fd_delta": 0,
+        "failures": 0
+      },
+      "proactor_fd_timer_chaos.timer_reconcile_and_backpressure": {
+        "non_thrash_steps": {"min": 15},
+        "blackhole_timeouts": {"min": 1},
+        "backpressure_recoveries": {"min": 1},
+        "fd_delta": 0,
+        "failures": 0
+      },
+      "proactor_fd_timer_chaos.shared_proactor_and_reentrancy": {
+        "sibling_resolvers": 2,
+        "foreign_deliveries": {"min": 1},
+        "reentrant_ops": {"quick": {"min": 16}, "full": {"min": 64}},
+        "fd_delta": 0,
+        "failures": 0
+      }
+    },
+    "negative_controls": {
+      "proactor_fd_timer_chaos.neg_fd_or_timer_leak_injected": {
+        "violation": "fd_or_timer_leak_detected",
+        "metrics": {"baseline_accepted": 1, "mutants_rejected": {"min": 1}}
+      },
+      "proactor_fd_timer_chaos.neg_stale_cqe_or_reentrant_drive_accepted": {
+        "violation": "stale_cqe_or_reentrant_accepted",
+        "metrics": {"baseline_accepted": 1, "mutants_rejected": {"min": 1}}
+      }
+    }
+  },
+  "fuzz_san_miri_oom": {
+    "requirements": {
+      "commands": {},
+      "compiler_runtime": [
+        "libclang_rt.fuzzer-x86_64.a",
+        "libclang_rt.asan-x86_64.a",
+        "libclang_rt.tsan-x86_64.a"
+      ],
+      "images": {},
+      "corpora": {}
+    },
+    "parameters": {
+      "fuzz_limits": {
+        "rss_limit_mb": 1024,
+        "seconds": {"quick": 8, "full": 60}
+      },
+      "fuzz_targets": [
+        "fuzz_wire_parse_roundtrip",
+        "fuzz_query_table_decode",
+        "fuzz_hosts_and_endpoint_parse",
+        "fuzz_tcp_stream_framing",
+        "fuzz_state_machine_ops"
+      ],
+      "asan_targets": [
+        "dns_record_test",
+        "query_table_test",
+        "record_extract_test",
+        "callback_table_test",
+        "poll_table_test",
+        "dns_cache_test",
+        "cancel_destroy_test",
+        "udp_resolve_e2e_test"
+      ],
+      "oom_max_ordinal": {"quick": 96, "full": 256},
+      "tsan_threads": 8,
+      "tsan_rounds": {"quick": 200, "full": 1000}
+    },
+    "cases": {
+      "fuzz_san_miri_oom.fuzz_wire_parse_roundtrip": {
+        "runs": {"quick": {"min": 1000}, "full": {"min": 10000}},
+        "seconds": {"quick": {"min": 8}, "full": {"min": 60}},
+        "crashes": 0
+      },
+      "fuzz_san_miri_oom.fuzz_query_table_decode": {
+        "runs": {"quick": {"min": 1000}, "full": {"min": 10000}},
+        "seconds": {"quick": {"min": 8}, "full": {"min": 60}},
+        "crashes": 0
+      },
+      "fuzz_san_miri_oom.fuzz_hosts_and_endpoint_parse": {
+        "runs": {"quick": {"min": 1000}, "full": {"min": 10000}},
+        "seconds": {"quick": {"min": 8}, "full": {"min": 60}},
+        "crashes": 0
+      },
+      "fuzz_san_miri_oom.fuzz_tcp_stream_framing": {
+        "runs": {"quick": {"min": 1000}, "full": {"min": 10000}},
+        "seconds": {"quick": {"min": 8}, "full": {"min": 60}},
+        "crashes": 0
+      },
+      "fuzz_san_miri_oom.fuzz_state_machine_ops": {
+        "runs": {"quick": {"min": 1000}, "full": {"min": 10000}},
+        "seconds": {"quick": {"min": 8}, "full": {"min": 60}},
+        "crashes": 0
+      },
+      "fuzz_san_miri_oom.asan_ubsan_lsan_suite": {
+        "tests_passed": {"min": 8},
+        "sanitizer_errors": 0
+      },
+      "fuzz_san_miri_oom.tsan_multithread_lifecycle": {
+        "threads": {"min": 8},
+        "rounds": {"quick": {"min": 200}, "full": {"min": 1000}},
+        "data_races": 0
+      },
+      "fuzz_san_miri_oom.oom_alloc_fault_injection": {
+        "ordinals_tested": {"quick": {"min": 64}, "full": {"min": 128}},
+        "injected_failures": {"quick": {"min": 32}, "full": {"min": 64}},
+        "leaks": 0,
+        "crashes": 0
+      }
+    },
+    "negative_controls": {
+      "fuzz_san_miri_oom.neg_corrupted_rr_or_ub_injected": {
+        "violation": "corrupted_rr_or_ub_caught",
+        "metrics": {"baseline_accepted": 1, "mutants_rejected": {"min": 1}}
+      }
+    }
+  }
+}
