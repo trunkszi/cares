@@ -1,0 +1,2 @@
+Phttps://svc.example.test
+192.0.2.20 svc.example.test

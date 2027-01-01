@@ -1,0 +1,145 @@
+{
+  "resilience_failover_cache": {
+    "requirements": {
+      "commands": {},
+      "compiler_runtime": [],
+      "images": {},
+      "corpora": {}
+    },
+    "parameters": {
+      "failover_timeout_ms": 250,
+      "cancel_storm_submits": {"quick": 128, "full": 512},
+      "cache_probe_window": 4
+    },
+    "cases": {
+      "resilience_failover_cache.multi_upstream_failover": {
+        "failover_successes": {"min": 3},
+        "blackhole_bypassed": {"min": 1},
+        "refused_bypassed": {"min": 1},
+        "servfail_bypassed": {"min": 1},
+        "failures": 0
+      },
+      "resilience_failover_cache.cache_ttl_and_neg_contract": {
+        "ttl_clamps_verified": {"min": 3},
+        "zero_ttl_uncached": {"min": 1},
+        "evictions_verified": {"min": 1},
+        "servfail_uncached": {"min": 1},
+        "static_fastpath_allocs": 0,
+        "failures": 0
+      },
+      "resilience_failover_cache.dual_stack_and_cancel_storm": {
+        "partial_dual_stack_ok": {"min": 2},
+        "storm_submits": {"quick": {"min": 128}, "full": {"min": 512}},
+        "post_storm_healthy": {"min": 1},
+        "fd_delta": 0,
+        "failures": 0
+      }
+    },
+    "negative_controls": {
+      "resilience_failover_cache.neg_cache_servfail_or_slot_exhaustion": {
+        "violation": "servfail_cached_or_slot_leak",
+        "metrics": {"baseline_accepted": 1, "mutants_rejected": {"min": 1}}
+      }
+    }
+  },
+  "bench_soak_tma_parity": {
+    "requirements": {
+      "commands": {
+        "perf": "^perf version \\d",
+        "AMDuProfPcm": "AMDuProfPcm Version 5\\.",
+        "llvm-mca": "LLVM version 23\\.",
+        "pytest": "^pytest \\d"
+      },
+      "compiler_runtime": [],
+      "images": {},
+      "corpora": {}
+    },
+    "parameters": {
+      "golden_corpus_file": "dns_golden_corpus.json",
+      "golden_corpus_sha256": "89890358a37e5e6a7f86955ee9adf6bce69d4b7cd7240b89a7f88e591a79d8f5",
+      "micro_iterations": {"quick": 200000, "full": 1000000},
+      "tma_three_points": [100000, 500000, 900000],
+      "e2e_samples": {"quick": 4000, "full": 20000},
+      "e2e_target_qps": {"quick": 4000, "full": 8000},
+      "tcp_samples": {"quick": 1000, "full": 4000},
+      "tcp_target_qps": {"quick": 1000, "full": 1500},
+      "soak_seconds": {"quick": 15, "full": 300},
+      "cross_language": {
+        "repo": "cares-rs",
+        "cases": [
+          "e2e_udp_event_driven",
+          "e2e_udp_sqpoll",
+          "e2e_tcp_fallback"
+        ],
+        "metrics": [
+          "throughput_qps",
+          "p50_us",
+          "p99_us",
+          "p999_us"
+        ],
+        "micro_metrics": [
+          "query_table_ns_per_op",
+          "record_extract_ns_per_op"
+        ]
+      }
+    },
+    "cases": {
+      "bench_soak_tma_parity.micro_hotpath_tma": {
+        "operations": {"quick": {"min": 200000}, "full": {"min": 1000000}},
+        "hotpath_allocs": 0,
+        "query_table_ns_per_op": {"min": 0.1},
+        "record_extract_ns_per_op": {"min": 0.1},
+        "flush_unchanged_ns_per_op": {"min": 0.1},
+        "three_point_linearity_pct": {"max": 15.0},
+        "pmu_cycles": {"min": 1},
+        "pmu_instructions": {"min": 1},
+        "ipc": {"min": 0.1},
+        "branch_misses_per_op": {"max": 0.05}
+      },
+      "bench_soak_tma_parity.e2e_udp_event_driven": {
+        "samples": {"quick": {"min": 4000}, "full": {"min": 20000}},
+        "throughput_qps": {"min": 500.0},
+        "p50_us": {"max": 5000.0},
+        "p99_us": {"max": 25000.0},
+        "p999_us": {"max": 100000.0},
+        "errors": 0
+      },
+      "bench_soak_tma_parity.e2e_udp_sqpoll": {
+        "samples": {"quick": {"min": 4000}, "full": {"min": 20000}},
+        "throughput_qps": {"min": 500.0},
+        "p50_us": {"max": 5000.0},
+        "p99_us": {"max": 25000.0},
+        "p999_us": {"max": 100000.0},
+        "errors": 0
+      },
+      "bench_soak_tma_parity.e2e_tcp_fallback": {
+        "samples": {"quick": {"min": 1000}, "full": {"min": 4000}},
+        "throughput_qps": {"min": 200.0},
+        "p50_us": {"max": 10000.0},
+        "p99_us": {"max": 50000.0},
+        "p999_us": {"max": 150000.0},
+        "errors": 0
+      },
+      "bench_soak_tma_parity.mixed_soak": {
+        "seconds": {"quick": {"min": 15}, "full": {"min": 300}},
+        "operations": {"quick": {"min": 1000}, "full": {"min": 20000}},
+        "rss_delta_mib": {"max": 32.0},
+        "fd_delta": 0,
+        "errors": 0
+      },
+      "bench_soak_tma_parity.golden_corpus_parity": {
+        "cases_total": 17,
+        "valid_parsed": {"min": 13, "max": 14},
+        "upstream_134_delta": {"min": 0, "max": 1},
+        "malformed_rejected": 3,
+        "mismatches": 0
+      }
+    },
+    "negative_controls": {
+      "bench_soak_tma_parity.neg_hotpath_alloc_or_regression_injected": {
+        "violation": "hotpath_allocation_detected",
+        "metrics": {"baseline_accepted": 1, "mutants_rejected": {"min": 1}}
+      }
+    }
+  }
+}

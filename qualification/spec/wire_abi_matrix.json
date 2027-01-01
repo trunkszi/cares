@@ -1,0 +1,129 @@
+{
+  "dns_wire_conformance": {
+    "requirements": {
+      "commands": {
+        "dnsmasq": "^Dnsmasq version 2\\.91\\b",
+        "docker": "^Docker version \\d"
+      },
+      "compiler_runtime": [],
+      "images": {
+        "coredns/coredns:1.12.0": "sha256:40384aa1f5ea6bfdc77997d243aec73da05f27aed0c5e9d65bfa98933c519d97"
+      },
+      "corpora": {}
+    },
+    "parameters": {
+      "golden_corpus_file": "dns_golden_corpus.json",
+      "golden_corpus_sha256": "89890358a37e5e6a7f86955ee9adf6bce69d4b7cd7240b89a7f88e591a79d8f5",
+      "coredns_image": "coredns/coredns:1.12.0",
+      "coredns_digest": "sha256:40384aa1f5ea6bfdc77997d243aec73da05f27aed0c5e9d65bfa98933c519d97",
+      "dnsmasq_min_queries": {"quick": 8, "full": 16},
+      "coredns_min_queries": {"quick": 10, "full": 20},
+      "adversarial_scenarios": [
+        "txid_spoof_rejected",
+        "qname_spoof_rejected",
+        "tcp_1b_fragmentation",
+        "tcp_mid_frame_eof_retry",
+        "compression_loop_rejected",
+        "dnssec_mixed_a_rrsig_nsec_dnskey",
+        "caa_prohibition_semicolon",
+        "caa_empty_value_rfc8659",
+        "case_0x20_preservation"
+      ]
+    },
+    "cases": {
+      "dns_wire_conformance.golden_corpus_wire": {
+        "cases_total": 17,
+        "valid_parsed": {"min": 13, "max": 14},
+        "upstream_134_delta": {"min": 0, "max": 1},
+        "malformed_rejected": 3,
+        "mismatches": 0
+      },
+      "dns_wire_conformance.live_dnsmasq_interop": {
+        "queries": {"quick": {"min": 8}, "full": {"min": 16}},
+        "ipv4_passed": {"min": 2},
+        "ipv6_passed": {"min": 2},
+        "tcp_passed": {"min": 1},
+        "failures": 0
+      },
+      "dns_wire_conformance.live_coredns_interop": {
+        "queries": {"quick": {"min": 10}, "full": {"min": 20}},
+        "rr_types_verified": {"min": 8},
+        "tc_fallback_passed": {"min": 1},
+        "stayopen_reused": {"min": 1},
+        "failures": 0
+      },
+      "dns_wire_conformance.adversarial_wire_and_tcp_framing": {
+        "scenarios": 9,
+        "spoofs_rejected": {"min": 2},
+        "tcp_fragment_passed": {"min": 1},
+        "malformed_rejected": {"min": 1},
+        "failures": 0
+      }
+    },
+    "negative_controls": {
+      "dns_wire_conformance.neg_txid_or_qname_spoof_accepted": {
+        "violation": "spoofed_reply_accepted",
+        "metrics": {"baseline_accepted": 1, "mutants_rejected": {"min": 1}}
+      },
+      "dns_wire_conformance.neg_dnssec_mixed_or_truncated_ignored": {
+        "violation": "truncated_or_dnssec_mismatch",
+        "metrics": {"baseline_accepted": 1, "mutants_rejected": {"min": 1}}
+      }
+    }
+  },
+  "compile_abi_dualtrack": {
+    "requirements": {
+      "commands": {
+        "clang-glibc": "^clang version 21\\.",
+        "gcc-glibc": "\\) 16\\.",
+        "gcc-musl": "\\) 16\\.",
+        "llvm-mca": "LLVM version 23\\.",
+        "rumdl": "^rumdl \\d"
+      },
+      "compiler_runtime": [],
+      "images": {},
+      "corpora": {}
+    },
+    "parameters": {
+      "consumer_toolchains": ["clang-glibc", "gcc-musl"],
+      "tier1_presets": ["clang-glibc-debug", "gcc-musl-debug"],
+      "consteval_targets": [
+        "error_types_consteval_test",
+        "record_rr_consteval_test",
+        "query_table_consteval_test",
+        "record_extract_consteval_test",
+        "channel_primitives_consteval_test",
+        "poll_table_cache_consteval_test"
+      ],
+      "compile_fail_min": 10
+    },
+    "cases": {
+      "compile_abi_dualtrack.static_threadless_audit": {
+        "archives_checked": {"min": 2},
+        "threadless_verified": {"min": 2},
+        "forbidden_symbols": 0
+      },
+      "compile_abi_dualtrack.dual_toolchain_consumer": {
+        "toolchains": 2,
+        "consumers_passed": 2,
+        "failures": 0
+      },
+      "compile_abi_dualtrack.consteval_and_compile_fail_matrix": {
+        "consteval_passed": {"min": 6},
+        "compile_fail_passed": {"min": 10},
+        "unexpected_results": 0
+      },
+      "compile_abi_dualtrack.tier1_probe_codegen": {
+        "presets_verified": 2,
+        "probes_verified": {"min": 12},
+        "violations": 0
+      }
+    },
+    "negative_controls": {
+      "compile_abi_dualtrack.neg_threaded_cares_or_abi_escape": {
+        "violation": "abi_or_threading_escape_caught",
+        "metrics": {"baseline_accepted": 1, "mutants_rejected": {"min": 1}}
+      }
+    }
+  }
+}
