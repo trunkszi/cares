@@ -175,33 +175,38 @@ def micro_hotpath_tma(ctx):
         "pinned_core": core,
     }
 
-    try:
-        uprof_path, _ = prepare_host.find_tool("AMDuProfPcm", r"AMDuProfPcm Version 5\.")
-        csv_out = ctx.out_dir / "uprof_pcm.csv"
-        _run(
-            [
-                uprof_path,
-                "profile",
-                "-m",
-                "ipc",
-                "-c",
-                f"core={core}",
-                "-o",
-                csv_out,
-                "--",
-                "taskset",
-                "-c",
-                str(core),
-                driver_bin(),
-                "tma-point",
-                "--iters",
-                ctx.parameters["tma_three_points"][0],
-            ],
-            timeout=120,
-        )
+    uprof_path, _ = prepare_host.find_tool("AMDuProfPcm", r"AMDuProfPcm Version 5\.")
+    csv_out = ctx.out_dir / "uprof_pcm.csv"
+    csv_out.unlink(missing_ok=True)
+    three_pts = ctx.parameters["tma_three_points"]
+    uprof_rc, uprof_out = _run(
+        [
+            uprof_path,
+            "-m",
+            "ipc,pipeline_util,l1,l2,dc",
+            "-c",
+            f"core={core}",
+            "-C",
+            "-o",
+            str(csv_out),
+            "--",
+            "taskset",
+            "-c",
+            str(core),
+            driver_bin(),
+            "tma-point",
+            "--iters",
+            three_pts[1],
+        ],
+        timeout=120,
+        allow_nonzero=not ctx.strict_tools,
+    )
+    csv_size = csv_out.stat().st_size if csv_out.is_file() else 0
+    if ctx.strict_tools and (uprof_rc != 0 or csv_size == 0):
+        raise RuntimeError(f"AMDuProfPcm failed (rc={uprof_rc}, csv_bytes={csv_size}): {uprof_out[-600:]}")
+    if csv_size > 0:
         metrics["uprof_pcm_csv"] = str(csv_out)
-    except Exception:
-        pass
+        metrics["uprof_pcm_bytes"] = csv_size
     return metrics
 
 

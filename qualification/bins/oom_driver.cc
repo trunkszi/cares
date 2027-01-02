@@ -192,6 +192,19 @@ int RunNegCorrupt() {
   return (base_ok && mutants_rejected == 2) ? 0 : 34;
 }
 
+[[gnu::noinline]] int RunNegAsanMutant() {
+  // Intentional 1-byte heap-buffer-overflow so ASan aborts loudly and proves the sanitizer gate catches real bugs.
+  volatile std::size_t len = 8u;
+  auto* buf = static_cast<std::uint8_t*>(std::malloc(len));
+  if (buf == nullptr) return 35;
+  for (std::size_t i = 0u; i < len; ++i) buf[i] = static_cast<std::uint8_t>(i);
+  volatile std::size_t oob = len;
+  buf[oob] = 0xAAu;
+  const int acc = static_cast<int>(buf[oob]);
+  std::free(buf);
+  return acc == 0 ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -217,5 +230,6 @@ int main(int argc, char** argv) {
   if (cmd == "oom-sweep") return RunOomSweep(max_ordinal);
   if (cmd == "tsan-stress") return RunTsanStress(threads, rounds);
   if (cmd == "neg-corrupt") return RunNegCorrupt();
+  if (cmd == "neg-asan-mutant") return RunNegAsanMutant();
   return 2;
 }

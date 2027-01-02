@@ -150,6 +150,8 @@ def test_prepare_host_strict_vs_relaxed(monkeypatch):
 
     ok = prepare_host.inspect(tuple(ledger.SUITES), strict_tools=True)
     assert ok["ready"] is True and ok["errors"] == []
+    assert len(ok["git_head_sha"]) == 40 and len(ok["git_tree_sha"]) == 40
+    assert ok["git_head_sha"] != ok["git_tree_sha"]
 
     def bad_ver(name, pat):
         if name == "dnsmasq":

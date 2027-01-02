@@ -76,6 +76,24 @@ def clean_env(extra=None):
     return env
 
 
+def git_traceability():
+    """Return HEAD commit SHA and HEAD^{tree} SHA for reproducible post-rebase traceability."""
+    info = {}
+    for key, rev in (("git_head_sha", "HEAD"), ("git_tree_sha", "HEAD^{tree}")):
+        done = subprocess.run(
+            ["git", "-C", str(REPOSITORY), "rev-parse", rev],
+            env=clean_env({"LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0"}),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        info[key] = done.stdout.strip() if done.returncode == 0 else "unknown"
+    return info
+
+
 def _terminate(signum, _frame):
     for each in TERMINATION_SIGNALS:
         signal.signal(each, lambda *_: None)

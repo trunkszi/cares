@@ -128,6 +128,10 @@ def _build_external_consumer(ctx, toolchain, *, neg_escape=False):
     return 0, run_out
 
 
+def _find_forbidden_symbols(nm_text):
+    return [bad for bad in FORBIDDEN_ARCHIVE_SYMBOLS if re.search(rf"\b{re.escape(bad)}\b", nm_text)]
+
+
 def static_threadless_audit(ctx):
     archives_checked = 0
     threadless_verified = 0
@@ -139,9 +143,7 @@ def static_threadless_audit(ctx):
         prefix = _vcpkg_prefix(tc)
         archive = prefix / "lib/libcares.a"
         _, out = _run([nm_cmd, archive], timeout=60)
-        for bad in FORBIDDEN_ARCHIVE_SYMBOLS:
-            if re.search(rf"\b{re.escape(bad)}\b", out):
-                forbidden_found += 1
+        forbidden_found += len(_find_forbidden_symbols(out))
         archives_checked += 1
         # Verify runtime ares_threadsafety() == ARES_FALSE via compiled external consumer for this toolchain.
         rc, run_out = _build_external_consumer(ctx, tc, neg_escape=False)
@@ -228,11 +230,17 @@ def tier1_probe_codegen(ctx):
 
 
 def neg_threaded_cares_or_abi_escape(ctx):
+    if _find_forbidden_symbols("U malloc\nU free\n"):
+        raise ValueError("clean baseline symbol table unexpectedly flagged")
+    caught_syms = _find_forbidden_symbols("U malloc\nU pthread_create\nU pthread_mutex_lock\n")
+    if "pthread_create" not in caught_syms or "pthread_mutex_lock" not in caught_syms:
+        raise ValueError(f"threaded symbol mutant was not caught: {caught_syms}")
+
     _build_external_consumer(ctx, "clang-glibc", neg_escape=False)
     rc, out = _build_external_consumer(ctx, "clang-glibc", neg_escape=True)
     if rc == 0 or "field key does not belong to the record type" not in out:
         raise ValueError(f"expected compile-fail ABI rejection, got rc={rc}: {out[-600:]}")
-    return {"baseline_accepted": 1, "mutants_rejected": 1, "violation": "abi_or_threading_escape_caught"}
+    return {"baseline_accepted": 1, "mutants_rejected": 2, "violation": "abi_or_threading_escape_caught"}
 
 
 CASES = {

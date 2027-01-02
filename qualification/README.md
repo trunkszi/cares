@@ -15,19 +15,22 @@ build only the core library.
   (`dns_golden_corpus.json`), and `SHA256SUMS`.
 - `scripts/`: orchestrator (`run.py`), host preflight (`prepare_host.py`),
   ledger engine (`ledger.py`), loopback DNS peers (`dns_peers.py`), six suite
-  runners, `compare_cross_lang.py`, and offline `pytest` unit tests.
+  runners, `compare_cross_lang.py`, `diff_fuzz_corpus.py`, and offline `pytest`
+  unit tests.
 - `RESULTS.md`: recorded quiet-host evidence ledger and cross-language parity.
 
 ## Six pillars and eight negative controls
 
 1. `dns_wire_conformance`: 17-case RFC wire corpus, live `dnsmasq` and pinned
-   Docker `coredns` interop, 9 adversarial wire and TCP framing checks, and 2
-   negative controls (`neg_txid_or_qname_spoof_accepted`,
+   Docker `coredns` interop (including persistent TCP `USEVC` + `STAYOPEN`
+   reuse), 9 adversarial wire and TCP framing checks, and 2 negative controls
+   (`neg_txid_or_qname_spoof_accepted`,
    `neg_dnssec_mixed_or_truncated_ignored`).
 2. `compile_abi_dualtrack`: static threadless archive audit, Clang glibc and
    GCC musl external `find_package` consumers, `consteval` and `compile_fail`
    matrix, Tier-1 probe codegen, and 1 negative control
-   (`neg_threaded_cares_or_abi_escape`).
+   (`neg_threaded_cares_or_abi_escape`, verifying both mutated `pthread` symbol
+   rejection and P2996 ABI compile-fail).
 3. `proactor_fd_timer_chaos`: event-driven and SQPOLL ring modes, high-FD ABA
    and quarantine, timer reconciliation and tiny-ring backpressure, shared
    proactor foreign-observer delivery and reentrancy rejection, and 2 negative
@@ -36,15 +39,18 @@ build only the core library.
 4. `fuzz_san_miri_oom`: five libFuzzer targets (8s quick, 60s full, 1024 MiB
    RSS cap), ASan/UBSan/LSan test suite, 8-thread TSan lifecycle stress,
    allocator OOM fault sweep, and 1 negative control
-   (`neg_corrupted_rr_or_ub_injected`).
+   (`neg_corrupted_rr_or_ub_injected`, including a live ASan heap-overflow
+   mutant).
 5. `resilience_failover_cache`: blackhole, REFUSED, and SERVFAIL failover,
-   cache TTL/eviction/zero-alloc fast-path and SERVFAIL non-caching, dual-stack
-   partial cache policy and cancel storm, and 1 negative control
+   cache TTL, eviction, zero-alloc fast-path, and SERVFAIL non-caching,
+   dual-stack partial cache policy and cancel storm, and 1 negative control
    (`neg_cache_servfail_or_slot_exhaustion`).
 6. `bench_soak_tma_parity`: zero-alloc micro-hotpath with core-pinned 3-point
-   PMU linearity, paced open-loop UDP event-driven, UDP SQPOLL, and TCP
-   fallback latency, 15s/300s mixed soak, golden-corpus semantic parity, and 1
-   negative control (`neg_hotpath_alloc_or_regression_injected`).
+   PMU linearity and strict `AMDuProfPcm` CSV capture, paced open-loop UDP
+   event-driven, UDP SQPOLL, and TCP fallback latency (with responder `TTL=0`
+   to prevent `c-ares` internal qcache bypass), 15s and 300s 100%-wire mixed
+   soak, golden-corpus semantic parity, and 1 negative control
+   (`neg_hotpath_alloc_or_regression_injected`).
 
 ## Prerequisites
 
@@ -74,24 +80,51 @@ Run the quick or full strict qualification ledger under
 
 ```bash
 python3 -B qualification/scripts/run.py --suite all --mode quick \
-  --strict-tools --out-dir qualification/out/final-quick
+	--strict-tools --out-dir qualification/out/final-quick
 python3 -B qualification/scripts/run.py --suite all --mode full \
-  --strict-tools --out-dir qualification/out/final-full
+	--strict-tools --out-dir qualification/out/final-full
 ```
 
 Run a single suite by name:
 
 ```bash
 python3 -B qualification/scripts/run.py --suite dns_wire_conformance \
-  --mode quick --strict-tools
+	--mode quick --strict-tools
 ```
 
-Compare full ledgers against `cares-rs`:
+Compare full ledgers offline against `cares-rs`:
 
 ```bash
 python3 -B qualification/scripts/compare_cross_lang.py \
-  --cpp-ledger qualification/out/final-full/results.jsonl \
-  --rust-ledger ../cares-rs/qualification/out/final-full/results.jsonl \
-  --out-json qualification/out/final-full/cross_lang_parity.json \
-  --out-md qualification/out/final-full/cross_lang_parity.md
+	--cpp-ledger qualification/out/final-full/results.jsonl \
+	--rust-ledger ../cares-rs/qualification/out/final-full/results.jsonl \
+	--out-json qualification/out/final-full/cross_lang_parity.json \
+	--out-md qualification/out/final-full/cross_lang_parity.md
+```
+
+Run a same-session interleaved A-B-B-A benchmark pinned to one physical core
+with a single shared loopback responder (`TTL=0`):
+
+```bash
+python3 -B qualification/scripts/compare_cross_lang.py --interleaved-abba \
+	--mode full \
+	--cpp-driver qualification/build/clang-release/bin/bench_soak_tma_driver \
+	--rust-driver ../cares-rs/qualification/target/drivers/release/bench_soak_tma_driver \
+	--responder qualification/build/clang-release/bin/fast_dns_responder \
+	--out-json qualification/out/final-full/abba_parity.json \
+	--out-md qualification/out/final-full/abba_parity.md
+```
+
+Replay deduplicated fuzz corpora differentially through both wire parsers:
+
+```bash
+python3 -B qualification/scripts/diff_fuzz_corpus.py \
+	--cpp-driver qualification/build/clang-release/bin/wire_conformance_driver \
+	--rust-driver ../cares-rs/qualification/target/drivers/release/wire_conformance_driver \
+	--cpp-corpus-dir qualification/out/final-full/fuzz_san_miri_oom/corpus/fuzz_wire_parse_roundtrip \
+	--rust-corpus-dir ../cares-rs/qualification/out/final-full/fuzz_san_miri_oom/fuzz_corpus/fuzz_wire_parse_roundtrip \
+	--extra-corpus-dir qualification/fuzz/corpus/fuzz_wire_parse_roundtrip \
+	--extra-corpus-dir ../cares-rs/qualification/fuzz/corpus/fuzz_wire_parse_roundtrip \
+	--out-json qualification/out/final-full/fuzz_diff_report.json \
+	--out-md qualification/out/final-full/fuzz_diff_report.md
 ```

@@ -123,6 +123,8 @@
       "bench_soak_tma_parity.mixed_soak": {
         "seconds": {"quick": {"min": 15}, "full": {"min": 300}},
         "operations": {"quick": {"min": 1000}, "full": {"min": 20000}},
+        "throughput_qps": {"min": 200.0},
+        "p99_us": {"max": 50000.0},
         "rss_delta_mib": {"max": 32.0},
         "fd_delta": 0,
         "errors": 0

@@ -49,7 +49,7 @@
         "queries": {"quick": {"min": 10}, "full": {"min": 20}},
         "rr_types_verified": {"min": 8},
         "tc_fallback_passed": {"min": 1},
-        "stayopen_reused": {"min": 1},
+        "stayopen_reused": {"min": 5},
         "failures": 0
       },
       "dns_wire_conformance.adversarial_wire_and_tcp_framing": {

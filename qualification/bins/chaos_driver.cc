@@ -78,6 +78,17 @@ int RunRingModes(std::uint16_t port, std::uint32_t queries) {
   return (failures == 0u && fd_delta == 0) ? 0 : 14;
 }
 
+// Mutated CQE decoder that omits generation verification, simulating a broken generation guard on stale CQEs.
+[[nodiscard]] bool DecodeWithoutGenCheck(const cares::PollTable<64>& table, std::uint16_t slot,
+                                         std::uint32_t /*stale_gen*/, std::uint32_t revents,
+                                         ares_fd_events_t& out) noexcept {
+  const int fd = table.FdAt(slot);
+  if (fd < 0) return false;
+  out.fd = static_cast<ares_socket_t>(fd);
+  out.events = (revents & 0x0001u) != 0u ? ARES_FD_EVENT_READ : ARES_FD_EVENT_NONE;
+  return true;
+}
+
 int RunFdHighAba(std::uint16_t port, std::uint32_t cycles, std::uint32_t high_fd_target, bool neg_fd_leak,
                  bool neg_stale_cqe) {
   const int fd_before = cares::qual::CountOpenFds();
@@ -115,10 +126,10 @@ int RunFdHighAba(std::uint16_t port, std::uint32_t cycles, std::uint32_t high_fd
     } else {
       ++failures;
     }
-    // Baseline checks stale token on closed slot0; --neg-stale-cqe mutates input to live slot1 token.
-    const std::uint16_t check_slot = (neg_stale_cqe && slot1) ? *slot1 : *slot0;
-    const std::uint32_t check_gen = (neg_stale_cqe && slot1) ? uring::Generation(table.TokenFor(*slot1)) : uring::Generation(tok);
-    const bool stale_accepted = table.DecodePollCqe(check_slot, check_gen, 0x0001, ev);
+    // Baseline uses real PollTable::DecodePollCqe on stale tok; --neg-stale-cqe omits the generation check.
+    const bool stale_accepted = neg_stale_cqe
+                                    ? DecodeWithoutGenCheck(table, *slot0, uring::Generation(tok), 0x0001, ev)
+                                    : table.DecodePollCqe(*slot0, uring::Generation(tok), 0x0001, ev);
     if (stale_accepted) ++failures;
     table.MarkIdle(*slot0);
     if (slot1) {
@@ -177,8 +188,9 @@ int RunFdHighAba(std::uint16_t port, std::uint32_t cycles, std::uint32_t high_fd
     }
     const auto new_gen = uring::Generation(table.TokenFor(*sl2));
     ares_fd_events_t stale_ev{};
-    const auto probe_gen = neg_stale_cqe ? new_gen : old_gen;
-    const bool stale_ok = table.DecodePollCqe(*sl2, probe_gen, 0x0001, stale_ev);
+    const bool stale_ok = neg_stale_cqe
+                              ? DecodeWithoutGenCheck(table, *sl2, old_gen, 0x0001, stale_ev)
+                              : table.DecodePollCqe(*sl2, old_gen, 0x0001, stale_ev);
     if (new_gen != old_gen && !stale_ok) ++aba_ok;
     else ++failures;
     static_cast<void>(table.OnSocketState(s2, cares::SocketInterest::None));
@@ -300,7 +312,7 @@ int RunTimerBackpressure(std::uint16_t port, std::uint16_t drop_port, std::uint3
   return (failures == 0u && fd_delta == 0) ? 0 : 36;
 }
 
-int RunSharedReentrancy(std::uint16_t port, std::uint32_t rounds) {
+int RunSharedReentrancy(std::uint16_t port, std::uint32_t rounds, bool neg_reentrant_accept) {
   const int fd_before = cares::qual::CountOpenFds();
   std::uint32_t foreign_deliveries = 0;
   std::uint32_t reentrant_ops = 0;
@@ -375,13 +387,15 @@ int RunSharedReentrancy(std::uint16_t port, std::uint32_t rounds) {
       struct Reenter {
         std::optional<cares::Resolver<>>* owner{nullptr};
         bool destroy{false};
+        bool neg_reentrant_accept{false};
         bool ok{false};
         void On(cares::Result<cares::DnsRecordRef>) noexcept {
           if (owner == nullptr || !owner->has_value()) return;
           (*owner)->StepDriver();
           auto blocked = (*owner)->ResolveEndpoints("blocked.chaos.test", 80, 100);
-          const bool rejected_reentrant =
+          const bool real_rejected =
               !blocked && blocked.error() == cares::Error::FromUring(uring::UringErrorCode::kInvalid);
+          const bool rejected_reentrant = neg_reentrant_accept ? false : real_rejected;
           if (!rejected_reentrant) return;
           if (destroy) {
             (*owner)->CancelAll();
@@ -393,7 +407,7 @@ int RunSharedReentrancy(std::uint16_t port, std::uint32_t rounds) {
           }
           ok = true;
         }
-      } cb{&slot, (i & 1u) != 0u, false};
+      } cb{&slot, (i & 1u) != 0u, neg_reentrant_accept, false};
       static_cast<void>(
           slot->SubmitQuery("reenter.onion", cares::DnsClass::IN, cares::DnsType::A, uarch::bind<&Reenter::On>(cb)));
       if (cb.ok) ++reentrant_ops;
@@ -405,7 +419,7 @@ int RunSharedReentrancy(std::uint16_t port, std::uint32_t rounds) {
   const int fd_delta = cares::qual::CountOpenFds() - fd_before;
   std::printf("{\"sibling_resolvers\":2,\"foreign_deliveries\":%u,\"reentrant_ops\":%u,\"fd_delta\":%d,\"failures\":%u}\n",
               foreign_deliveries, reentrant_ops, fd_delta, failures);
-  return (failures == 0u && fd_delta == 0) ? 0 : 44;
+  return (failures == 0u && fd_delta == 0) ? 0 : 22;
 }
 
 }  // namespace
@@ -422,6 +436,7 @@ int main(int argc, char** argv) {
   std::uint32_t rounds = 16;
   bool neg_fd_leak = false;
   bool neg_stale_cqe = false;
+  bool neg_reentrant_accept = false;
 
   for (int i = 2; i < argc; ++i) {
     const std::string_view arg{argv[i]};
@@ -443,6 +458,8 @@ int main(int argc, char** argv) {
       neg_fd_leak = true;
     } else if (arg == "--neg-stale-cqe") {
       neg_stale_cqe = true;
+    } else if (arg == "--neg-reentrant-accept") {
+      neg_reentrant_accept = true;
     } else {
       return 2;
     }
@@ -451,6 +468,6 @@ int main(int argc, char** argv) {
   if (cmd == "ring-modes") return RunRingModes(port, queries);
   if (cmd == "fd-high-aba") return RunFdHighAba(port, cycles, high_fd, neg_fd_leak, neg_stale_cqe);
   if (cmd == "timer-backpressure") return RunTimerBackpressure(port, drop_port, timeout_ms);
-  if (cmd == "shared-reentrancy") return RunSharedReentrancy(port, rounds);
+  if (cmd == "shared-reentrancy") return RunSharedReentrancy(port, rounds, neg_reentrant_accept);
   return 2;
 }

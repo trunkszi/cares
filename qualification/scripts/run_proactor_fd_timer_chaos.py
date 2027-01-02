@@ -95,13 +95,24 @@ def neg_stale_cqe_or_reentrant_drive_accepted(ctx):
             ["fd-high-aba", "--port", port, "--cycles", 16, "--high-fd", high_fd, "--neg-stale-cqe"],
             allow_nonzero=True,
         )
+        rc_rb, rb_out = _run_driver(["shared-reentrancy", "--port", port, "--rounds", 4])
+        rc_rm, rm_out = _run_driver(
+            ["shared-reentrancy", "--port", port, "--rounds", 4, "--neg-reentrant-accept"],
+            allow_nonzero=True,
+        )
     base = json.loads(base_out.strip().splitlines()[-1])
     mut = json.loads(mut_out.strip().splitlines()[-1])
+    rbase = json.loads(rb_out.strip().splitlines()[-1])
+    rmut = json.loads(rm_out.strip().splitlines()[-1])
     if rc_base != 0 or base.get("failures") != 0 or base.get("aba_cycles", 0) < 16:
         raise ValueError(f"baseline stale-cqe check failed: rc={rc_base} {base}")
+    if rc_rb != 0 or rbase.get("failures") != 0 or rbase.get("reentrant_ops", 0) < 4:
+        raise ValueError(f"baseline reentrancy check failed: rc={rc_rb} {rbase}")
     if rc_mut == 0 or mut.get("failures", 0) < 1 or mut.get("aba_cycles", 1) != 0:
         raise ValueError(f"stale-cqe mutant was not caught: rc={rc_mut} {mut}")
-    return {"baseline_accepted": 1, "mutants_rejected": 1, "violation": "stale_cqe_or_reentrant_accepted"}
+    if rc_rm == 0 or rmut.get("failures", 0) < 1 or rmut.get("reentrant_ops", 1) != 0:
+        raise ValueError(f"reentrant-drive mutant was not caught: rc={rc_rm} {rmut}")
+    return {"baseline_accepted": 1, "mutants_rejected": 2, "violation": "stale_cqe_or_reentrant_accepted"}
 
 
 CASES = {
