@@ -104,7 +104,7 @@ struct QuestionInfo {
   rr[6] = 0u;
   rr[7] = 0u;
   rr[8] = 0u;
-  rr[9] = 60u;
+  rr[9] = 0u;  // TTL=0 prevents c-ares internal qcache from bypassing loopback wire I/O.
   rr[10] = static_cast<std::uint8_t>(rdlen >> 8u);
   rr[11] = static_cast<std::uint8_t>(rdlen & 0xFFu);
   if (want_a) {

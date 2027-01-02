@@ -26,7 +26,7 @@ def build_tsan_driver():
     return ledger.build("clang-tsan", "oom_driver")
 
 
-def _run(cmd, *, cwd=ledger.REPOSITORY, env=None, timeout=600):
+def _run_status(cmd, *, cwd=ledger.REPOSITORY, env=None, timeout=600):
     done = subprocess.run(
         [str(part) for part in cmd],
         cwd=cwd,
@@ -38,9 +38,14 @@ def _run(cmd, *, cwd=ledger.REPOSITORY, env=None, timeout=600):
         timeout=timeout,
         check=False,
     )
-    if done.returncode != 0:
-        raise RuntimeError(f"command {cmd[:3]} exited {done.returncode}: {done.stdout[-1000:]}")
-    return done.stdout
+    return done.returncode, done.stdout
+
+
+def _run(cmd, *, cwd=ledger.REPOSITORY, env=None, timeout=600):
+    rc, out = _run_status(cmd, cwd=cwd, env=env, timeout=timeout)
+    if rc != 0:
+        raise RuntimeError(f"command {cmd[:3]} exited {rc}: {out[-1000:]}")
+    return out
 
 
 def _run_fuzzer(ctx, target):
@@ -138,9 +143,13 @@ def neg_corrupted_rr_or_ub_injected(_ctx):
     data = json.loads(out.strip().splitlines()[-1])
     if data.get("baseline_accepted") != 1 or data.get("mutants_rejected", 0) < 1:
         raise ValueError(f"corrupted RR negative control failed: {data}")
+    rc_san, san_out = _run_status([driver, "neg-asan-mutant"], env=env, timeout=60)
+    if rc_san == 0 or not re.search(r"AddressSanitizer:|UndefinedBehaviorSanitizer:", san_out):
+        raise ValueError(f"ASan/UBSan runtime mutant was not caught: rc={rc_san} {san_out[-400:]}")
     return {
         "baseline_accepted": data["baseline_accepted"],
-        "mutants_rejected": data["mutants_rejected"],
+        "mutants_rejected": data["mutants_rejected"] + 1,
+        "sanitizer_mutant_caught": 1,
         "violation": "corrupted_rr_or_ub_caught",
     }
 

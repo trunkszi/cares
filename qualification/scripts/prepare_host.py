@@ -168,7 +168,10 @@ def inspect(suites, *, strict_tools=False):
     """Probe every tool, compiler runtime, pinned image, and kernel capability."""
     specs = ledger.check_specs()
     needs = [specs[suite]["requirements"] for suite in suites]
+    git_info = ledger.git_traceability()
     report = {
+        "git_head_sha": git_info["git_head_sha"],
+        "git_tree_sha": git_info["git_tree_sha"],
         "commands": {},
         "compiler_runtime": {},
         "images": {},

@@ -6,11 +6,25 @@ Speedup ratios above 1.0 favor C++ (`cpp / rust` for throughput, `rust / cpp` fo
 import argparse
 import json
 import math
+import os
+import subprocess
+import time
 from pathlib import Path
 
+import dns_peers
 import ledger
 
 SUITE = "bench_soak_tma_parity"
+ABBA_MICRO_METRICS = (
+    "query_table_ns_per_op",
+    "record_extract_ns_per_op",
+    "flush_unchanged_ns_per_op",
+)
+ABBA_E2E_SPECS = (
+    ("e2e_udp_event_driven", "normal", "event", "e2e-udp", "e2e_samples", "e2e_target_qps"),
+    ("e2e_udp_sqpoll", "normal", "sqpoll", "e2e-sqpoll", "e2e_samples", "e2e_target_qps"),
+    ("e2e_tcp_fallback", "tc-fallback", "tcp", "e2e-tcp", "tcp_samples", "tcp_target_qps"),
+)
 
 
 def _cross_spec():
@@ -213,24 +227,226 @@ def markdown(report):
     return "\n".join(lines) + "\n"
 
 
+def _read_proc_stat_cpus():
+    stats = {}
+    try:
+        text = Path("/proc/stat").read_text(encoding="utf-8")
+    except OSError:
+        return stats
+    for line in text.splitlines():
+        if not line.startswith("cpu") or line.startswith("cpu "):
+            continue
+        parts = line.split()
+        cpu_tag = parts[0][3:]
+        if not cpu_tag.isdigit() or len(parts) < 6:
+            continue
+        vals = [int(x) for x in parts[1:] if x.isdigit()]
+        idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+        stats[int(cpu_tag)] = (sum(vals), idle)
+    return stats
+
+
+def _select_least_busy_core(sample_sec=0.05):
+    allowed = sorted(os.sched_getaffinity(0))
+    if not allowed:
+        return 0
+    candidates = [c for c in allowed if c != 0] or allowed
+    first = _read_proc_stat_cpus()
+    if first and sample_sec > 0:
+        time.sleep(sample_sec)
+        second = _read_proc_stat_cpus()
+        scored = []
+        for cpu in candidates:
+            if cpu in first and cpu in second:
+                dt = max(1, second[cpu][0] - first[cpu][0])
+                di = max(0, second[cpu][1] - first[cpu][1])
+                busy = max(0.0, float(dt - di) / float(dt))
+                scored.append((busy, cpu))
+        if scored:
+            scored.sort()
+            return scored[0][1]
+    return candidates[min(1, len(candidates) - 1)]
+
+
+def _run_driver_json(cmd, timeout=300):
+    done = subprocess.run(
+        [str(part) for part in cmd],
+        env=ledger.clean_env(),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        timeout=timeout,
+        check=False,
+    )
+    if done.returncode != 0:
+        raise RuntimeError(f"driver {cmd[:4]} exited {done.returncode}: {done.stdout[-600:]}")
+    lines = [ln for ln in done.stdout.splitlines() if ln.strip()]
+    if not lines:
+        raise RuntimeError(f"driver {cmd[:4]} produced no JSON output")
+    return json.loads(lines[-1])
+
+
+def _abba_stats(cpp_runs, rust_runs, keys):
+    out = {}
+    for key in keys:
+        a1, a2 = float(cpp_runs[0][key]), float(cpp_runs[1][key])
+        b1, b2 = float(rust_runs[0][key]), float(rust_runs[1][key])
+        for label, val in (("cpp", a1), ("cpp", a2), ("rust", b1), ("rust", b2)):
+            if not math.isfinite(val) or val <= 0:
+                raise ValueError(f"invalid ABBA {label} metric {key} = {val!r}")
+        cpp_avg = (a1 + a2) * 0.5
+        rust_avg = (b1 + b2) * 0.5
+        cpp_drift = round(abs(a2 - a1) / max(1e-9, cpp_avg) * 100.0, 3)
+        rust_drift = round(abs(b2 - b1) / max(1e-9, rust_avg) * 100.0, 3)
+        speedup = (cpp_avg / rust_avg) if key.startswith("throughput") else (rust_avg / cpp_avg)
+        out[key] = {
+            "cpp": round(cpp_avg, 6),
+            "cpp_runs": [a1, a2],
+            "cpp_drift_pct": cpp_drift,
+            "rust": round(rust_avg, 6),
+            "rust_runs": [b1, b2],
+            "rust_drift_pct": rust_drift,
+            "speedup": round(speedup, 6),
+        }
+    return out
+
+
+def _run_abba_sequence(cpp_cmd, rust_cmd, *, check_allocs=False, check_errors=False):
+    cpp_runs, rust_runs = [], []
+    for side, cmd in (("cpp", cpp_cmd), ("rust", rust_cmd), ("rust", rust_cmd), ("cpp", cpp_cmd)):
+        data = _run_driver_json(cmd)
+        if check_allocs and data.get("hotpath_allocs", 0) != 0:
+            raise ValueError(f"{side} micro run reported non-zero hotpath_allocs: {data}")
+        if check_errors:
+            if data.get("errors", 0) != 0:
+                raise ValueError(f"{side} e2e run reported errors: {data}")
+            if not (data["p50_us"] <= data["p99_us"] <= data["p999_us"]):
+                raise ValueError(f"{side} e2e run reported non-monotonic percentiles: {data}")
+        (cpp_runs if side == "cpp" else rust_runs).append(data)
+    return cpp_runs, rust_runs
+
+
+def run_interleaved_abba(cpp_driver, rust_driver, responder, mode="quick"):
+    """Run micro (same least-busy core) and E2E (shared responder) in A-B-B-A order."""
+    if mode not in ledger.MODES:
+        raise ValueError(f"unsupported mode: {mode}")
+    params = ledger.check_specs()[SUITE]["parameters"]
+    spec = params["cross_language"]
+    core = _select_least_busy_core()
+    iters = params["micro_iterations"][mode]
+
+    micro_cpp_cmd = ["taskset", "-c", str(core), str(cpp_driver), "micro", "--iters", str(iters)]
+    micro_rust_cmd = ["taskset", "-c", str(core), str(rust_driver), "--mode", "micro", "--iters", str(iters)]
+    m_cpp, m_rust = _run_abba_sequence(micro_cpp_cmd, micro_rust_cmd, check_allocs=True)
+    micro_summary = _abba_stats(m_cpp, m_rust, ABBA_MICRO_METRICS)
+
+    cases = {}
+    for resp_mode in ("normal", "tc-fallback"):
+        mode_specs = [entry for entry in ABBA_E2E_SPECS if entry[1] == resp_mode]
+        with dns_peers.fast_dns_responder(responder, mode=resp_mode) as port:
+            for case_name, _, cpp_mode, rust_mode, samples_key, qps_key in mode_specs:
+                samples = params[samples_key][mode]
+                target_qps = params[qps_key][mode]
+                cpp_cmd = [
+                    str(cpp_driver),
+                    "e2e",
+                    "--mode",
+                    cpp_mode,
+                    "--port",
+                    str(port),
+                    "--samples",
+                    str(samples),
+                    "--target-qps",
+                    str(target_qps),
+                ]
+                rust_cmd = [
+                    str(rust_driver),
+                    "--mode",
+                    rust_mode,
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(port),
+                    "--queries",
+                    str(samples),
+                    "--target-qps",
+                    str(target_qps),
+                ]
+                c_runs, r_runs = _run_abba_sequence(cpp_cmd, rust_cmd, check_errors=True)
+                cases[case_name] = _abba_stats(c_runs, r_runs, spec["metrics"])
+
+    return {
+        "schema_version": 1,
+        "protocol": "interleaved_abba",
+        "order": ["cpp", "rust", "rust", "cpp"],
+        "mode": mode,
+        "pinned_core": core,
+        "cpp_repo": "cares",
+        "rust_repo": spec["repo"],
+        "micro_hotpath_tma": micro_summary,
+        "cases": cases,
+    }
+
+
+def markdown_abba(report):
+    lines = [
+        f"# Interleaved A-B-B-A Cross-Language Benchmark ({report['mode']})",
+        "",
+        f"- Order: `{' -> '.join(report['order'])}`",
+        f"- Pinned physical core (micro): `{report['pinned_core']}`",
+        "- Shared loopback responder: single `fast_dns_responder` per mode (`normal`, `tc-fallback`)",
+        "",
+        "| Case | Metric | cares avg (drift%) | cares-rs avg (drift%) | Speedup |",
+        "| :--- | :--- | ---: | ---: | ---: |",
+    ]
+    for key, item in report["micro_hotpath_tma"].items():
+        lines.append(
+            f"| micro_hotpath_tma | {key} | {item['cpp']:.3f} ({item['cpp_drift_pct']:.2f}%) | "
+            f"{item['rust']:.3f} ({item['rust_drift_pct']:.2f}%) | {item['speedup']:.4g}x |"
+        )
+    for name, metrics in report["cases"].items():
+        for key, item in metrics.items():
+            lines.append(
+                f"| {name} | {key} | {item['cpp']:.3f} ({item['cpp_drift_pct']:.2f}%) | "
+                f"{item['rust']:.3f} ({item['rust_drift_pct']:.2f}%) | {item['speedup']:.4g}x |"
+            )
+    return "\n".join(lines) + "\n"
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--cpp-ledger", required=True, type=Path)
-    parser.add_argument("--rust-ledger", required=True, type=Path)
+    parser.add_argument("--interleaved-abba", action="store_true", help="run same-session A-B-B-A benchmark")
+    parser.add_argument("--cpp-ledger", type=Path)
+    parser.add_argument("--rust-ledger", type=Path)
+    parser.add_argument("--cpp-driver", type=Path)
+    parser.add_argument("--rust-driver", type=Path)
+    parser.add_argument("--responder", type=Path)
+    parser.add_argument("--mode", choices=ledger.MODES, default="quick")
     parser.add_argument("--out-json", type=Path)
     parser.add_argument("--out-md", type=Path)
     args = parser.parse_args(argv)
     try:
-        report = compare(args.cpp_ledger, args.rust_ledger)
+        if args.interleaved_abba:
+            if not args.cpp_driver or not args.rust_driver or not args.responder:
+                raise ValueError("--interleaved-abba requires --cpp-driver, --rust-driver, and --responder")
+            with ledger.unwind_on_termination(), ledger.heavy_lock():
+                report = run_interleaved_abba(args.cpp_driver, args.rust_driver, args.responder, mode=args.mode)
+            md_text = markdown_abba(report)
+        else:
+            if not args.cpp_ledger or not args.rust_ledger:
+                raise ValueError("ledger mode requires --cpp-ledger and --rust-ledger")
+            report = compare(args.cpp_ledger, args.rust_ledger)
+            md_text = markdown(report)
         text = json.dumps(report, indent=2, allow_nan=False) + "\n"
         if args.out_json:
             ledger.write_text(args.out_json, text)
         if args.out_md:
-            ledger.write_text(args.out_md, markdown(report))
+            ledger.write_text(args.out_md, md_text)
         if not args.out_json and not args.out_md:
             print(text, end="")
         return 0
-    except (ValueError, TypeError, KeyError, OSError) as exc:
+    except (ValueError, TypeError, KeyError, OSError, RuntimeError) as exc:
         parser.error(str(exc))
 
 

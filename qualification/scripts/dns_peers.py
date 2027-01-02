@@ -347,6 +347,10 @@ class AdversarialDnsServer:
             spoof = _build_simple_reply(txid ^ 0x5555, raw_qname, qtype, qclass, answers=[(1, 60, bytes([198, 51, 100, 1]))])
             real = _build_simple_reply(txid, raw_qname, qtype, qclass, answers=[(1, 60, bytes([192, 0, 2, 10]))])
             return [spoof, real]
+        if lower == "spoof-only.adv.test":
+            wrong_txid = _build_simple_reply(txid ^ 0x5555, raw_qname, qtype, qclass, answers=[(1, 60, bytes([198, 51, 100, 1]))])
+            wrong_qname = _build_simple_reply(txid, _encode_qname("evil.adv.test"), qtype, qclass, answers=[(1, 60, bytes([198, 51, 100, 2]))])
+            return [wrong_txid, wrong_qname]
         if lower == "txid-spoof-mutant.adv.test":
             return [_build_simple_reply(txid, raw_qname, qtype, qclass, answers=[(1, 60, bytes([198, 51, 100, 1]))])]
         if lower == "qname-spoof.adv.test":

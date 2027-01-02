@@ -166,14 +166,22 @@ def adversarial_wire_and_tcp_framing(_ctx):
 def neg_txid_or_qname_spoof_accepted(_ctx):
     with dns_peers.AdversarialDnsServer("adversarial") as server:
         rc_base, base_out = _run_driver(["adversarial", "--port", server.port], timeout=45)
-        rc_mut, mut_out = _run_driver(["adversarial", "--port", server.port, "--neg-spoof"], timeout=45, allow_nonzero=True)
+        rc_neg, neg_out = _run_driver(["neg-spoof", "--port", server.port], timeout=45)
     base = json.loads(base_out.strip().splitlines()[-1])
-    mut = json.loads(mut_out.strip().splitlines()[-1])
+    neg = json.loads(neg_out.strip().splitlines()[-1])
     if rc_base != 0 or base.get("spoofs_rejected", 0) < 2 or base.get("failures", 1) != 0:
         raise ValueError(f"baseline failed spoof rejection: rc={rc_base} {base}")
-    if rc_mut == 0 or mut.get("failures", 0) < 1 or mut.get("spoofs_rejected", 1) != 0:
-        raise ValueError(f"spoof mutant was not caught by verifier: rc={rc_mut} {mut}")
-    return {"baseline_accepted": 1, "mutants_rejected": 1, "violation": "spoofed_reply_accepted"}
+    if (
+        rc_neg != 0
+        or neg.get("resolver_timed_out") != 1
+        or neg.get("baseline_accepted") != 1
+        or neg.get("txid_mismatch_caught") != 1
+        or neg.get("qname_mismatch_caught") != 1
+        or neg.get("mutants_rejected", 0) < 2
+        or neg.get("failures", 1) != 0
+    ):
+        raise ValueError(f"spoof negative control was not caught by verifier: rc={rc_neg} {neg}")
+    return {"baseline_accepted": 1, "mutants_rejected": 2, "violation": "spoofed_reply_accepted"}
 
 
 def neg_dnssec_mixed_or_truncated_ignored(_ctx):

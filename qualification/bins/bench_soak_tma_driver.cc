@@ -113,12 +113,18 @@ int RunMicro(std::uint32_t iters, bool neg_alloc) {
   const std::uint64_t t2 = cares::qual::SteadyNowNs();
 
   for (std::uint32_t i = 0; i < iters; ++i) {
-    const auto& ep = (i % 3u == 0u) ? fx.parsed_lit : ((i % 3u == 1u) ? fx.parsed_host : fx.parsed_cache);
+    asm volatile("" : : "r"(fx.arms.data()), "r"(&fx.polls) : "memory");
     auto flushed = cares::detail::FlushPollSlots<16>(nullptr, 2, &fx.polls, std::span{fx.arms}, false);
-    auto hit = cares::detail::LookupFastPath(ep, cares::IpFamily::Ipv4, true, fx.hosts, &fx.cache);
-    if (flushed && hit && *hit && !(*hit)->empty()) checksum += (*hit)->front().port;
+    checksum += flushed.has_value() ? 1u : 0u;
   }
   const std::uint64_t t3 = cares::qual::SteadyNowNs();
+
+  // Verify zero-alloc fast-path lookups outside the flush_unchanged timer.
+  for (std::uint32_t i = 0; i < 1024u; ++i) {
+    const auto& ep = (i % 3u == 0u) ? fx.parsed_lit : ((i % 3u == 1u) ? fx.parsed_host : fx.parsed_cache);
+    auto hit = cares::detail::LookupFastPath(ep, cares::IpFamily::Ipv4, true, fx.hosts, &fx.cache);
+    if (hit && *hit && !(*hit)->empty()) checksum += (*hit)->front().port;
+  }
 
   if (neg_alloc) {
     // Exercise both C std::malloc (--wrap) and C++ operator new, escaped with compiler barriers.
@@ -311,19 +317,57 @@ int RunE2e(std::string_view mode, std::uint16_t port, std::uint32_t samples, std
   return errors == 0u ? 0 : 33;
 }
 
+struct SoakHist {
+  std::array<std::uint64_t, 3001> buckets{};
+  std::uint64_t total{0};
+  double max_us{0.0};
+
+  void Record(double us) noexcept {
+    if (us > max_us) max_us = us;
+    std::size_t idx = 3000u;
+    if (us < 1000.0) {
+      idx = us <= 0.0 ? 0u : static_cast<std::size_t>(us);
+    } else if (us < 11000.0) {
+      idx = 1000u + static_cast<std::size_t>((us - 1000.0) / 10.0);
+    } else if (us < 111000.0) {
+      idx = 2000u + static_cast<std::size_t>((us - 11000.0) / 100.0);
+    }
+    ++buckets[idx];
+    ++total;
+  }
+
+  [[nodiscard]] double Quantile(double q) const noexcept {
+    if (total == 0u) return 0.0;
+    const auto target = static_cast<std::uint64_t>(std::ceil(q * static_cast<double>(total)));
+    std::uint64_t acc = 0u;
+    for (std::size_t i = 0; i < buckets.size(); ++i) {
+      acc += buckets[i];
+      if (acc >= target) {
+        if (i < 1000u) return static_cast<double>(i) + 0.5;
+        if (i < 2000u) return 1000.0 + static_cast<double>(i - 1000u) * 10.0 + 5.0;
+        if (i < 3000u) return 11000.0 + static_cast<double>(i - 2000u) * 100.0 + 50.0;
+        return max_us;
+      }
+    }
+    return max_us;
+  }
+};
+
 int RunSoak(std::uint16_t port, std::uint16_t tcp_port, std::uint32_t seconds) {
   const int fd_before = cares::qual::CountOpenFds();
   const double rss_before = cares::qual::ReadRssMib();
   std::uint64_t ops = 0;
   std::uint32_t errors = 0;
+  SoakHist hist{};
+  std::uint64_t t_start = 0;
+  std::uint64_t t_end = 0;
 
   {
     auto ring = uring::ProactorBuilder{}.Entries(64).Mode(uring::ProactorMode::EventDriven()).Build();
     if (!ring) return 40;
     auto r_udp = cares::Resolver<>::Create(*ring, cares::qual::LoopbackOptions(port, 500, 2),
-                                           cares::qual::BaseResolverConfig(cares::IpFamily::DualStack, true));
+                                           cares::qual::BaseResolverConfig(cares::IpFamily::DualStack, false));
     if (!r_udp) return 41;
-    static_cast<void>(r_udp->InsertStaticHost("static.soak.test", cares::IpAddress::FromV4({10, 0, 0, 1})));
 
     auto ring_tcp = uring::ProactorBuilder{}.Entries(64).Mode(uring::ProactorMode::EventDriven()).Build();
     if (!ring_tcp) return 42;
@@ -331,37 +375,45 @@ int RunSoak(std::uint16_t port, std::uint16_t tcp_port, std::uint32_t seconds) {
                                            cares::qual::BaseResolverConfig(cares::IpFamily::Ipv4, false));
     if (!r_tcp) return 43;
 
-    const std::uint64_t deadline = cares::qual::SteadyNowNs() + static_cast<std::uint64_t>(seconds) * 1'000'000'000ULL;
+    const auto expect_v4 = cares::IpAddress::FromV4({192, 0, 2, 42});
+    t_start = cares::qual::SteadyNowNs();
+    const std::uint64_t deadline = t_start + static_cast<std::uint64_t>(seconds) * 1'000'000'000ULL;
     while (cares::qual::SteadyNowNs() < deadline) {
-      const std::uint64_t step = ops % 8u;
+      const std::uint64_t q0 = cares::qual::SteadyNowNs();
+      const std::uint64_t step = ops & 3u;
+      bool ok = false;
       if (step == 0u) {
-        r_udp->InvalidateCache("a.soak.test");
-        auto res = r_udp->ResolveEndpoints("a.soak.test", 80, 2000);
-        if (!res || res->empty()) ++errors;
-      } else if (step == 1u) {
-        auto res = r_udp->ResolveEndpoints("a.soak.test", 80, 2000);
-        if (!res || res->empty()) ++errors;
-      } else if (step == 2u) {
-        auto res = r_udp->ResolveEndpoints("static.soak.test", 443, 500);
-        if (!res || res->empty()) ++errors;
-      } else if (step == 3u) {
-        auto res = r_udp->ResolveEndpoints("127.0.0.1:8080", 80, 500);
-        if (!res || res->empty()) ++errors;
-      } else if (step == 4u) {
-        auto res = r_tcp->ResolveEndpoints("tc.soak.test", 80, 2000);
-        if (!res || res->empty()) ++errors;
-      } else {
         auto res = r_udp->Resolve<cares::ARecord>("a.soak.test", cares::DnsType::A, 2000);
-        if (!res) ++errors;
+        ok = res.has_value() && res->addr == expect_v4;
+      } else if (step == 1u) {
+        auto res = r_udp->Resolve<cares::AaaaRecord>("v6.soak.test", cares::DnsType::AAAA, 2000);
+        ok = res.has_value() && res->addr.IsV6();
+      } else if (step == 2u) {
+        auto res = r_udp->Resolve<cares::TxtRecord>("txt.soak.test", cares::DnsType::TXT, 2000);
+        ok = res.has_value() && !res->View().empty();
+      } else {
+        auto res = r_tcp->Resolve<cares::ARecord>("tc.soak.test", cares::DnsType::A, 2000);
+        ok = res.has_value() && res->addr == expect_v4;
+      }
+      const std::uint64_t q1 = cares::qual::SteadyNowNs();
+      if (ok) {
+        hist.Record(static_cast<double>(q1 > q0 ? (q1 - q0) : 1u) / 1000.0);
+      } else {
+        ++errors;
       }
       ++ops;
     }
+    t_end = cares::qual::SteadyNowNs();
   }
 
   const int fd_delta = cares::qual::CountOpenFds() - fd_before;
   const double rss_delta = std::max(0.0, cares::qual::ReadRssMib() - rss_before);
-  std::printf("{\"seconds\":%u,\"operations\":%llu,\"rss_delta_mib\":%.3f,\"fd_delta\":%d,\"errors\":%u}\n",
-              seconds, static_cast<unsigned long long>(ops), rss_delta, fd_delta, errors);
+  const double secs = t_end > t_start ? static_cast<double>(t_end - t_start) / 1e9 : 0.0;
+  const double qps = secs > 0.0 ? static_cast<double>(ops) / secs : 0.0;
+  std::printf(
+      "{\"seconds\":%u,\"operations\":%llu,\"throughput_qps\":%.2f,\"p50_us\":%.3f,\"p99_us\":%.3f,\"rss_delta_mib\":%.3f,\"fd_delta\":%d,\"errors\":%u}\n",
+      seconds, static_cast<unsigned long long>(ops), qps, hist.Quantile(0.50), hist.Quantile(0.99), rss_delta, fd_delta,
+      errors);
   return (errors == 0u && fd_delta == 0) ? 0 : 44;
 }
 

@@ -1,4 +1,9 @@
+#include <arpa/inet.h>
 #include <ares.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
 
 #include <array>
 #include <cares/cares.hpp>
@@ -84,7 +89,8 @@ std::string SemanticSummaryJson(std::string_view kind, const cares::DnsRecordRef
       const std::uint16_t raw_type = (ares_type == ARES_REC_TYPE_RAW_RR)
                                          ? ares_dns_rr_get_u16(raw, ARES_RR_RAW_RR_TYPE)
                                          : static_cast<std::uint16_t>(ares_type);
-      if (raw_type == 46u || raw_type == 47u || raw_type == 48u || raw_type == 50u) {
+      if (raw_type == 43u || raw_type == 46u || raw_type == 47u || raw_type == 48u || raw_type == 50u ||
+          raw_type == 51u) {
         has_dnssec = true;
       }
       if (!record_answers) continue;
@@ -199,14 +205,26 @@ int RunGoldenBatch(bool neg_ignore_tc) {
   const std::string ver_str = ver != nullptr ? std::string(ver) : std::string("unknown");
   std::string line;
   while (std::getline(std::cin, line)) {
+    while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
     if (line.empty()) continue;
-    const auto tab1 = line.find('\t');
-    if (tab1 == std::string::npos) return 2;
-    const auto tab2 = line.find('\t', tab1 + 1u);
-    if (tab2 == std::string::npos) return 2;
-    const std::string id = line.substr(0, tab1);
-    const std::string kind = line.substr(tab1 + 1u, tab2 - tab1 - 1u);
-    const std::string hex = line.substr(tab2 + 1u);
+    const auto sep1 = line.find_first_of("\t ");
+    if (sep1 == std::string::npos) return 2;
+    const auto k_start = line.find_first_not_of("\t ", sep1);
+    if (k_start == std::string::npos) return 2;
+    const auto sep2 = line.find_first_of("\t ", k_start);
+    const std::string id = line.substr(0, sep1);
+    std::string kind;
+    std::string hex;
+    if (sep2 == std::string::npos) {
+      kind = line.substr(k_start);
+    } else {
+      kind = line.substr(k_start, sep2 - k_start);
+      const auto h_start = line.find_first_not_of("\t ", sep2);
+      if (h_start != std::string::npos) {
+        const auto h_end = line.find_last_not_of("\t ");
+        hex = line.substr(h_start, h_end - h_start + 1u);
+      }
+    }
     std::vector<std::uint8_t> bytes;
     if (!cares::qual::DecodeHex(hex, bytes)) return 3;
     auto parsed = cares::DnsRecord::ParseWire(std::span<const std::uint8_t>{bytes});
@@ -329,16 +347,132 @@ int RunLiveCoreDns(std::uint16_t port, std::uint32_t min_queries) {
     else ++failures;
   }
 
-  while (queries < min_queries) {
-    auto ep = resolver->ResolveEndpoints("a.example.test", 80, 2000);
-    ++queries;
-    if (ep && !ep->empty()) ++stayopen;
-    else ++failures;
+  // Dedicated TCP persistent-connection resolver (ARES_FLAG_USEVC | ARES_FLAG_STAYOPEN) for connection reuse.
+  {
+    auto ring_tcp = uring::Proactor::Create(64, uring::RingMode::kStandard64_16, cares::Resolver<>::RequiredCaps());
+    if (!ring_tcp) return 24;
+    auto r_stay = cares::Resolver<>::Create(*ring_tcp, cares::qual::LoopbackOptions(port, 500, 2, false, true),
+                                            cares::qual::BaseResolverConfig(cares::IpFamily::DualStack, false));
+    if (!r_stay) return 25;
+    const std::uint32_t needed = min_queries > queries ? (min_queries - queries) : 0u;
+    const std::uint32_t stay_iters = needed > 5u ? needed : 5u;
+    for (std::uint32_t i = 0; i < stay_iters; ++i) {
+      ++queries;
+      const std::uint32_t kind = i % 3u;
+      if (kind == 0u) {
+        auto r = r_stay->Resolve<cares::ARecord>("a.example.test", cares::DnsType::A, 2000);
+        if (r && r->addr == cares::IpAddress::FromV4({192, 0, 2, 10})) ++stayopen;
+        else ++failures;
+      } else if (kind == 1u) {
+        auto r = r_stay->Resolve<cares::AaaaRecord>("v6.example.test", cares::DnsType::AAAA, 2000);
+        if (r && r->addr.IsV6()) ++stayopen;
+        else ++failures;
+      } else {
+        auto r = r_stay->Resolve<cares::TxtRecord>("txt.example.test", cares::DnsType::TXT, 2000);
+        if (r && r->View().find("coredns-rfc-ok") != std::string_view::npos) ++stayopen;
+        else ++failures;
+      }
+    }
   }
 
   std::printf("{\"queries\":%u,\"rr_types_verified\":%u,\"tc_fallback_passed\":%u,\"stayopen_reused\":%u,\"failures\":%u}\n",
               queries, rr_types, tc_passed, stayopen, failures);
-  return failures == 0u ? 0 : 24;
+  return failures == 0u ? 0 : 26;
+}
+
+[[nodiscard]] std::string_view ValidateDnsWireResponse(std::uint16_t expected_txid, std::string_view expected_qname,
+                                                       cares::IpAddress expected_ip,
+                                                       std::span<const std::uint8_t> wire_bytes) noexcept {
+  if (wire_bytes.size() < 12u) return "malformed";
+  const auto wire_txid = static_cast<std::uint16_t>((static_cast<std::uint16_t>(wire_bytes[0]) << 8u) | wire_bytes[1]);
+  if (wire_txid != expected_txid) return "txid_mismatch";
+  auto parsed = cares::DnsRecord::ParseWire(wire_bytes);
+  if (!parsed) return "malformed";
+  auto q0 = parsed->QuestionAt(0);
+  if (!q0 || StripTrailingDot(q0->Name()) != expected_qname) return "qname_mismatch";
+  auto a = parsed->ExtractRrAt<cares::ARecord>(cares::RecordSection::Answer, 0);
+  if (!a || a->addr != expected_ip) return "ip_mismatch";
+  return "ok";
+}
+
+int RunNegSpoof(std::uint16_t port) {
+  auto ring = uring::Proactor::Create(64, uring::RingMode::kStandard64_16, cares::Resolver<>::RequiredCaps());
+  if (!ring) return 32;
+  std::uint32_t resolver_timed_out = 0;
+  std::uint32_t baseline_accepted = 0;
+  std::uint32_t txid_mismatch_caught = 0;
+  std::uint32_t qname_mismatch_caught = 0;
+  std::uint32_t failures = 0;
+
+  // (a) Live cares::Resolver must drop both wrong-TXID and wrong-QNAME replies and time out cleanly.
+  {
+    auto opts = cares::qual::LoopbackOptions(port, 250, 1, false, false);
+    auto r = cares::Resolver<>::Create(*ring, opts, cares::qual::BaseResolverConfig(cares::IpFamily::Ipv4, false));
+    if (!r) return 33;
+    auto res = r->ResolveWire("spoof-only.adv.test", cares::DnsType::A, 1500);
+    if (!res && res.error() == cares::Error::Timeout()) ++resolver_timed_out;
+    else ++failures;
+  }
+
+  // (b) Capture real baseline and real spoof packets over UDP and validate via shared ValidateDnsWireResponse.
+  const int sock = ::socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  if (sock < 0) return 34;
+  const timeval tv{.tv_sec = 1, .tv_usec = 0};
+  static_cast<void>(::setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)));
+  sockaddr_in dst{};
+  dst.sin_family = AF_INET;
+  dst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  dst.sin_port = htons(port);
+
+  auto send_query = [&](const char* qname, std::uint16_t txid) -> bool {
+    auto q = cares::DnsRecord::CreateQuery(qname, cares::DnsType::A, cares::DnsClass::IN, txid);
+    if (!q) return false;
+    std::array<std::byte, 256> buf{};
+    auto w = q->WriteWire(buf);
+    if (!w) return false;
+    const ssize_t sent = ::sendto(sock, buf.data(), *w, 0, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+    return sent == static_cast<ssize_t>(*w);
+  };
+
+  std::array<std::uint8_t, 2048> rx{};
+  if (send_query("base.adv.test", 0x4241u)) {
+    const ssize_t n = ::recvfrom(sock, rx.data(), rx.size(), 0, nullptr, nullptr);
+    if (n > 0 && ValidateDnsWireResponse(0x4241u, "base.adv.test", cares::IpAddress::FromV4({192, 0, 2, 42}),
+                                         std::span<const std::uint8_t>{rx.data(), static_cast<std::size_t>(n)}) == "ok") {
+      ++baseline_accepted;
+    } else {
+      ++failures;
+    }
+  } else {
+    ++failures;
+  }
+
+  if (send_query("spoof-only.adv.test", 0x4242u)) {
+    for (int i = 0; i < 2; ++i) {
+      const ssize_t n = ::recvfrom(sock, rx.data(), rx.size(), 0, nullptr, nullptr);
+      if (n <= 0) {
+        ++failures;
+        continue;
+      }
+      const std::string_view verdict = ValidateDnsWireResponse(
+          0x4242u, "spoof-only.adv.test", cares::IpAddress::FromV4({192, 0, 2, 10}),
+          std::span<const std::uint8_t>{rx.data(), static_cast<std::size_t>(n)});
+      if (verdict == "txid_mismatch") ++txid_mismatch_caught;
+      else if (verdict == "qname_mismatch") ++qname_mismatch_caught;
+      else ++failures;
+    }
+  } else {
+    ++failures;
+  }
+  static_cast<void>(::close(sock));
+
+  const std::uint32_t mutants_rejected = txid_mismatch_caught + qname_mismatch_caught;
+  std::printf("{\"resolver_timed_out\":%u,\"baseline_accepted\":%u,\"txid_mismatch_caught\":%u,\"qname_mismatch_caught\":%u,\"mutants_rejected\":%u,\"failures\":%u}\n",
+              resolver_timed_out, baseline_accepted, txid_mismatch_caught, qname_mismatch_caught, mutants_rejected, failures);
+  return (failures == 0u && resolver_timed_out == 1u && baseline_accepted == 1u && txid_mismatch_caught == 1u &&
+          qname_mismatch_caught == 1u)
+             ? 0
+             : 35;
 }
 
 int RunAdversarial(std::uint16_t port, bool neg_spoof) {
@@ -520,5 +654,6 @@ int main(int argc, char** argv) {
   if (cmd == "live-dnsmasq") return RunLiveDnsmasq(port, queries, server_ipv4_only);
   if (cmd == "live-coredns") return RunLiveCoreDns(port, queries);
   if (cmd == "adversarial") return RunAdversarial(port, neg_spoof);
+  if (cmd == "neg-spoof") return RunNegSpoof(port);
   return 2;
 }
